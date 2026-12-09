@@ -105,3 +105,31 @@ test("uses earlier country counts when a partially committed day is retried", ()
   assert.deepEqual(summary(resumed).countries, { SE: 9, NO: 1, DK: 0 });
   assert.throws(() => selectAffiliateProducts(records, [], [{ category: "Electronics", country: "SE", identities: [] }]), /previously imported/);
 });
+
+test("counts every committed row against the cap even if distinct rows acquire an overlapping alias", () => {
+  const first = selectAffiliateProducts(Array.from({ length: 10 }, (_, index) => offer(`id-${index}`)));
+  const overlappingAlias = JSON.stringify(["canonical", "resolved-after-import"]);
+  const selectedToday = first.products.map((product, index) => ({
+    ...product,
+    identities: index < 2 ? [...product.identities, overlappingAlias] : product.identities
+  }));
+  const next = selectAffiliateProducts([offer("brand-new")], [], selectedToday);
+  assert.equal(next.products.length, 0);
+  assert.equal(summary(next).alreadySelectedToday, 10);
+  assert.equal(summary(next).totalSelectedToday, 10);
+});
+
+test("returns newly linked historical aliases so a later feed cannot offer the same product alone", () => {
+  const original = offer("original", { canonicalId: "merchant:123" });
+  const alternate = offer("alternate", { source: "network-b", canonicalId: "merchant:123" });
+  const first = selectAffiliateProducts([original]);
+  const originalIdentities = first.products[0].identities;
+  const rediscovery = selectAffiliateProducts([alternate, original], originalIdentities);
+  assert.deepEqual(rediscovery.products, []);
+  assert.deepEqual(rediscovery.historyAliases, [JSON.stringify(["offer", "network-b", "campaign", "alternate"])]);
+  const later = selectAffiliateProducts([{ ...alternate, canonicalId: undefined }], [
+    ...originalIdentities, ...rediscovery.historyAliases
+  ]);
+  assert.deepEqual(later.products, []);
+  assert.deepEqual(later.historyAliases, []);
+});

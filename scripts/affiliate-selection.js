@@ -103,32 +103,33 @@ function chooseByCountry(products, countries, remaining) {
 
 /**
  * Select daily products from normalized, current feed records. Timestamp (when
- * given) is the source update time in Unix milliseconds. Pass successfully
- * imported products into selectedToday on retries to enforce the same daily cap.
- * Persist their identity keys to exclude them from subsequent days as well.
+ * given) is the source update time in Unix milliseconds. Pass one entry per
+ * committed row in selectedToday to enforce the daily cap, even if rows share
+ * identity aliases. Persist keys from successful imports and returned
+ * historyAliases to exclude known products from subsequent days.
  */
 function selectAffiliateProducts(records, priorIdentities = [], selectedToday = []) {
   const prior = new Set(priorIdentities);
-  const seenToday = new Set();
   const todayByCategory = new Map(productCategories.map((category) => [category, { SE: 0, NO: 0, DK: 0 }]));
   for (const { category, country, identities } of selectedToday) {
     if (!productCategorySet.has(category) || !countryCurrencies.has(country) ||
         !Array.isArray(identities) || !identities.length || !identities.every(isText)) {
       throw new TypeError("Invalid previously imported affiliate product");
     }
-    if (!identities.some((identity) => seenToday.has(identity))) todayByCategory.get(category)[country] += 1;
-    for (const identity of identities) {
-      prior.add(identity);
-      seenToday.add(identity);
-    }
+    todayByCategory.get(category)[country] += 1;
+    for (const identity of identities) prior.add(identity);
   }
   const eligible = records.map(eligibleProduct).filter(Boolean);
   const groups = groupProducts(eligible);
   const candidates = new Map(productCategories.map((category) => [category, []]));
+  const historyAliases = [];
   let alreadyImportedCount = 0;
   for (const { product, identities } of groups) {
     if (identities.some((identity) => prior.has(identity))) {
       alreadyImportedCount += 1;
+      for (const identity of identities) {
+        if (!prior.has(identity)) historyAliases.push(identity);
+      }
     } else {
       candidates.get(product.category).push({ ...product, identities: identities.sort(compareText) });
     }
@@ -150,7 +151,8 @@ function selectAffiliateProducts(records, priorIdentities = [], selectedToday = 
 
   return {
     products, categories: selectionByCategory, rejectedCount: records.length - eligible.length,
-    duplicateCount: eligible.length - groups.length, alreadyImportedCount
+    duplicateCount: eligible.length - groups.length, alreadyImportedCount,
+    historyAliases: historyAliases.sort(compareText)
   };
 }
 
