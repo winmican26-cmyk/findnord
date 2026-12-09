@@ -67,8 +67,12 @@ function createAdapter(dialect, query, withAccess, withTransaction) {
 // transaction, since this synchronous driver uses one underlying connection.
 function createSqliteAdapter(database) {
   let pending = Promise.resolve();
+  let connectionFailure;
   function serialize(operation) {
-    const result = pending.then(operation);
+    const result = pending.then(() => {
+      if (connectionFailure) throw connectionFailure;
+      return operation();
+    });
     pending = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -89,7 +93,10 @@ function createSqliteAdapter(database) {
         try {
           database.exec("ROLLBACK");
         } catch (rollbackError) {
-          throw new AggregateError([error, rollbackError], "SQLite transaction rollback failed");
+          const transactionFailure = new AggregateError([error, rollbackError], "SQLite transaction rollback failed");
+          // The failed transaction may still be open. Block even callers already queued.
+          connectionFailure = new Error("SQLite connection is unusable after failed rollback", { cause: transactionFailure });
+          throw transactionFailure;
         }
       }
       throw error;

@@ -70,6 +70,48 @@ test("SQLite rolls back failed transactions and makes independent callers wait",
   assert.deepEqual(await db.all("SELECT * FROM fixture"), [{ id: 2 }]);
 });
 
+test("SQLite rejects queued and future operations after rollback fails", async (t) => {
+  const connection = new Database(":memory:");
+  t.after(() => connection.close());
+  connection.exec("CREATE TABLE fixture (id INTEGER PRIMARY KEY)");
+  const injectedFailure = new Error("forced rollback failure");
+  const db = createSqliteAdapter({
+    prepare: connection.prepare.bind(connection),
+    get inTransaction() { return connection.inTransaction; },
+    exec(sql) {
+      if (sql === "ROLLBACK") throw injectedFailure;
+      return connection.exec(sql);
+    }
+  });
+
+  const entered = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const transactionFailure = new Error("fixture failure");
+  const operation = db.transaction(async (tx) => {
+    await tx.run("INSERT INTO fixture VALUES (?)", [1]);
+    entered.resolve();
+    await unblock.promise;
+    throw transactionFailure;
+  });
+  await entered.promise;
+  const checks = Promise.all([
+    assert.rejects(operation, (error) => {
+      assert(error instanceof AggregateError);
+      assert.deepEqual(error.errors, [transactionFailure, injectedFailure]);
+      return true;
+    }),
+    assert.rejects(db.all("SELECT * FROM fixture"), /SQLite connection is unusable/),
+    assert.rejects(db.run("INSERT INTO fixture VALUES (?)", [2]), /SQLite connection is unusable/)
+  ]);
+  unblock.resolve();
+  await checks;
+  await assert.rejects(db.transaction(() => assert.fail("callback ran")), /SQLite connection is unusable/);
+  assert.deepEqual(connection.prepare("SELECT id FROM fixture").all(), [{ id: 1 }]);
+  connection.exec("ROLLBACK");
+  assert.deepEqual(connection.prepare("SELECT id FROM fixture").all(), []);
+  await assert.rejects(db.get("SELECT 1"), /SQLite connection is unusable/);
+});
+
 test("PostgreSQL parameterizes shared SQL while preserving literals, comments and explicit variants", async () => {
   const shared = `SELECT '?' AS "?", 'it''s?' AS text /* ? */ WHERE value = ? -- ?\n AND name = ?`;
   const expected = `SELECT '?' AS "?", 'it''s?' AS text /* ? */ WHERE value = $1 -- ?\n AND name = $2`;
