@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { productionCatalogListings } = require("../db/seed-data");
 
-const root = path.resolve(__dirname, "..");
+const root = fs.realpathSync(path.resolve(__dirname, ".."));
 const publishDirectory = path.join(root, ".netlify-publish");
 const files = new Set([
   "index.html",
@@ -24,12 +24,23 @@ for (const listing of productionCatalogListings) {
   }
 }
 
+for (const file of files) {
+  const source = path.join(root, file);
+  if (!fs.lstatSync(source).isFile() || path.relative(source, fs.realpathSync(source))) {
+    throw new Error(`Not a regular publish asset in the checkout: ${file}`);
+  }
+}
+
+const existingOutput = fs.lstatSync(publishDirectory, { throwIfNoEntry: false });
+if (existingOutput && (!existingOutput.isDirectory() || path.relative(publishDirectory, fs.realpathSync(publishDirectory)))) {
+  throw new Error("The Netlify publish directory must be a regular directory in the checkout.");
+}
+
 // Clear the dedicated output so files removed from the allow-list cannot survive a rebuild.
 fs.rmSync(publishDirectory, { recursive: true, force: true });
 for (const file of files) {
   const source = path.join(root, file);
   const destination = path.join(publishDirectory, file);
-  if (!fs.lstatSync(source).isFile()) throw new Error(`Not a regular publish asset: ${file}`);
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.copyFileSync(source, destination);
 }
