@@ -187,7 +187,7 @@ const translations = {
     "ai.limitReached": "You've reached the 6-photo limit.",
     "detail.photoLabel": "Photo",
     "detail.morePhotos": "More photos",
-    "sell.photosHint": "1–6 photos, up to 1 MB each. Tap Make cover to feature a different photo.",
+    "sell.photosHint": "2–6 photos, up to 1 MB each. Tap Make cover to feature a different photo.",
     "photo.makeCover": "Make cover",
     "photo.uploadFailed": "Couldn't add that photo. Try a different image.",
     "account.actionCreate": "Create Sell Ad",
@@ -513,7 +513,7 @@ const translations = {
     "ai.limitReached": "Du har nått gränsen på 6 foton.",
     "detail.photoLabel": "Foto",
     "detail.morePhotos": "Fler foton",
-    "sell.photosHint": "1–6 foton, max 1 MB vardera. Tryck på Gör till omslag för att välja ett annat foto.",
+    "sell.photosHint": "2–6 foton, max 1 MB vardera. Tryck på Gör till omslag för att välja ett annat foto.",
     "photo.makeCover": "Gör till omslag",
     "photo.uploadFailed": "Kunde inte lägga till fotot. Prova en annan bild.",
     "account.actionCreate": "Skapa annons",
@@ -841,7 +841,7 @@ const translations = {
     "ai.limitReached": "Du har nådd grensen på 6 bilder.",
     "detail.photoLabel": "Bilde",
     "detail.morePhotos": "Flere bilder",
-    "sell.photosHint": "1–6 bilder, opptil 1 MB hver. Trykk på Gjør til forside for å velge et annet bilde.",
+    "sell.photosHint": "2–6 bilder, opptil 1 MB hver. Trykk på Gjør til forside for å velge et annet bilde.",
     "photo.makeCover": "Gjør til forside",
     "photo.uploadFailed": "Kunne ikke legge til bildet. Prøv et annet bilde.",
     "account.actionCreate": "Opprett annonse",
@@ -1167,7 +1167,7 @@ const translations = {
     "ai.limitReached": "Du har nået grænsen på 6 fotos.",
     "detail.photoLabel": "Foto",
     "detail.morePhotos": "Flere fotos",
-    "sell.photosHint": "1–6 fotos, op til 1 MB hver. Tryk på Gør til forside for at vælge et andet foto.",
+    "sell.photosHint": "2–6 fotos, op til 1 MB hver. Tryk på Gør til forside for at vælge et andet foto.",
     "photo.makeCover": "Gør til forside",
     "photo.uploadFailed": "Kunne ikke tilføje det foto. Prøv et andet billede.",
     "account.actionCreate": "Opret annonce",
@@ -1493,7 +1493,7 @@ const translations = {
     "ai.limitReached": "Olet saavuttanut 6 kuvan rajan.",
     "detail.photoLabel": "Kuva",
     "detail.morePhotos": "Lisää kuvia",
-    "sell.photosHint": "1–6 kuvaa, enintään 1 MB kukin. Napauta Aseta kansikuvaksi valitaksesi toisen kuvan.",
+    "sell.photosHint": "2–6 kuvaa, enintään 1 MB kukin. Napauta Aseta kansikuvaksi valitaksesi toisen kuvan.",
     "photo.makeCover": "Aseta kansikuvaksi",
     "photo.uploadFailed": "Kuvan lisääminen epäonnistui. Kokeile toista kuvaa.",
     "account.actionCreate": "Luo myynti-ilmoitus",
@@ -1819,7 +1819,7 @@ const translations = {
     "ai.limitReached": "Þú hefur náð 6 mynda hámarkinu.",
     "detail.photoLabel": "Mynd",
     "detail.morePhotos": "Fleiri myndir",
-    "sell.photosHint": "1–6 myndir, allt að 1 MB hver. Ýttu á Gera að forsíðumynd til að velja aðra mynd.",
+    "sell.photosHint": "2–6 myndir, allt að 1 MB hver. Ýttu á Gera að forsíðumynd til að velja aðra mynd.",
     "photo.makeCover": "Gera að forsíðumynd",
     "photo.uploadFailed": "Ekki var hægt að bæta myndinni við. Prófaðu aðra mynd.",
     "account.actionCreate": "Búa til auglýsingu",
@@ -5688,6 +5688,7 @@ function photoToCss(photo) {
   return `url(${photo.value}) center/cover no-repeat`;
 }
 
+const MIN_LISTING_PHOTOS = 2;
 const MAX_LISTING_PHOTOS = 6;
 const MAX_PHOTO_BYTES = 1024 * 1024;
 const MAX_PHOTO_DIMENSION = 1600;
@@ -5945,9 +5946,19 @@ function getSellFormValues() {
   };
 }
 
+function sellGalleryUnchanged(photos) {
+  if (!editingListingId) return false;
+  const listing = getMyListings().find((item) => item.id === editingListingId);
+  if (!listing) return false;
+  const original = getListingImages(listing).filter((image) => image.css);
+  return photos.length === original.length && photos.every((photo, i) => photo.kind === "existing" && photo.value === original[i].css);
+}
+
 function validateSellForm(values) {
   const errors = [];
-  if (values.photos.length < 1) errors.push("Add at least 1 photo.");
+  if (!sellGalleryUnchanged(values.photos) && (values.photos.length < MIN_LISTING_PHOTOS || values.photos.length > MAX_LISTING_PHOTOS)) {
+    errors.push(t("sell.photosHint"));
+  }
   if (!values.title) errors.push("Add a title.");
   if (!values.isFree && !values.rawPrice) errors.push("Set a price, or toggle Free.");
   if (!values.category) errors.push("Choose a category.");
@@ -6097,7 +6108,7 @@ function startEditListing(id) {
   if (!listing || listing.sellerId !== currentUser.id) return;
 
   editingListingId = id;
-  sellPhotos = getListingImages(listing).map((image) => ({ kind: "existing", value: image.css, aiGenerated: image.aiGenerated }));
+  sellPhotos = getListingImages(listing).filter((image) => image.css).map((image) => ({ kind: "existing", value: image.css, aiGenerated: image.aiGenerated }));
 
   const isFree = listing.price === "Free";
   document.getElementById("sell-title-input").value = listing.title;
@@ -6213,7 +6224,7 @@ async function commitEdit(values) {
       region: values.region,
       condition: values.condition,
       description: values.description,
-      images,
+      images: sellGalleryUnchanged(values.photos) ? undefined : images,
       // Present only when the field is visible -- sourceUrlFormValue() above
       // explains why "hidden" must mean OMITTED, never "".
       sourceUrl: sourceUrlFormValue()
@@ -6286,6 +6297,7 @@ function refreshSourceUrlFieldVisibility() {
 // strings are English-only, matching how RATE_LIMITED was already handled.
 function sellErrorMessage(error) {
   if (error.code === "RATE_LIMITED") return formatRetryMinutesMessage("rateLimit.listings", error.retryAfter);
+  if (error.code === "INVALID_PHOTO_COUNT" || error.code === "INVALID_LISTING_PHOTO") return t("sell.photosHint");
   if (error.code === "SOURCE_LINK_LOCKED") return t("sell.sourceUrlLocked");
   if (error.code === "INVALID_SOURCE_URL") return t("sell.sourceUrlInvalid");
   return error.message || t("sell.publishFailed");

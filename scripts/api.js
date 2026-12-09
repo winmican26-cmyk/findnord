@@ -4,6 +4,7 @@
 // isolated in-memory/temp-file database per run.
 
 const express = require("express");
+const { randomUUID } = require("node:crypto");
 const { categories } = require("../db/seed-data");
 const { makeId } = require("./db");
 const { createImageStorage } = require("./image-storage");
@@ -336,6 +337,7 @@ function sourceUrlPermissionError(user, db, listingId) {
 // the browser/server boundary) -- the real server-side enforcement a direct
 // API call can't bypass. See PATCH /listings/:id below for the edit path,
 // which already enforced this; POST /listings previously didn't.
+const MIN_LISTING_PHOTOS = 2;
 const MAX_LISTING_PHOTOS = 6;
 
 // NM-A25 (Phase 1 item 4): a lightweight prohibited-item keyword check at
@@ -460,21 +462,39 @@ function createApiRouter(db, options = {}) {
     );
   }
 
-  async function storeListingImages(rawImages, listingId, uploadedBy) {
-    const stored = [];
-    try {
-      for (let index = 0; index < rawImages.length; index += 1) {
-        const input = rawImages[index] || {};
-        const aiGenerated = Boolean(input.aiGenerated);
-        const record = await saveImageRecord(input.css, `${listingId}-${index}-${Date.now()}`, {
-          uploadedBy,
-          sourceType: aiGenerated ? "ai" : "upload"
-        });
-        stored.push({ ...record, aiGenerated });
+  // Existing images can only be retained from the gallery being edited.
+  // Never treat arbitrary CSS or another listing's /uploads URL as a photo.
+  async function storeListingImages(rawImages, listingId, uploadedBy, retained = new Set()) {
+    if (!Array.isArray(rawImages) || rawImages.length < MIN_LISTING_PHOTOS || rawImages.length > MAX_LISTING_PHOTOS) {
+      throw Object.assign(new Error("Choose between 2 and 6 photos."), { code: "INVALID_PHOTO_COUNT" });
+    }
+    const isUpload = (css) => typeof css === "string" && /^url\(data:image\/(?:jpeg|png|gif|webp);base64,[A-Za-z0-9+/]+=*\)(?: center\/cover no-repeat)?$/.test(css);
+    const isRetained = (css) => retained.has(css) && /^url\(\/uploads\/[\w.-]+\)(?: center\/cover no-repeat)?$/.test(css);
+    const usedReferences = new Set();
+    for (const input of rawImages) {
+      if (isUpload(input?.css)) continue;
+      if (!isRetained(input?.css) || usedReferences.has(input.css)) {
+        throw Object.assign(new Error("Choose valid photos for this listing."), { code: "INVALID_LISTING_PHOTO" });
       }
-      return stored;
+      usedReferences.add(input.css);
+    }
+    const images = [];
+    const createdFiles = [];
+    try {
+      for (const [index, input] of rawImages.entries()) {
+        const aiGenerated = Boolean(input.aiGenerated);
+        const record = await saveImageRecord(input.css, `${listingId}-${index}-${randomUUID()}`, {
+          uploadedBy, sourceType: aiGenerated ? "ai" : "upload"
+        });
+        if (isUpload(input.css)) createdFiles.push(record.css);
+        if (!record.byteSize || !record.width || !record.height) {
+          throw Object.assign(new Error("Choose valid photos for this listing."), { code: "INVALID_LISTING_PHOTO" });
+        }
+        images.push({ ...record, aiGenerated });
+      }
+      return { images, createdFiles };
     } catch (error) {
-      stored.forEach((image) => deleteFileIfLocal(image.css));
+      createdFiles.forEach(deleteFileIfLocal);
       throw error;
     }
   }
@@ -943,32 +963,9 @@ function createApiRouter(db, options = {}) {
       return;
     }
 
-    // Deployment-readiness audit finding: the PATCH (edit) path already caps
-    // images at MAX_LISTING_PHOTOS via .slice(0, 6) below; the create path
-    // never did, so a request that bypassed the client's own cap (a direct
-    // API call, not the real Sell form) could attach unlimited images to one
-    // listing. Same cap, same place, on create too.
-    const submittedImages = Array.isArray(fields.images) ? fields.images : [];
-    const rawImages = (submittedImages.length > 0
-      ? submittedImages
-      : fields.image
-        ? [{ css: fields.image, aiGenerated: Boolean(fields.aiPhoto) }]
-        : []).slice(0, MAX_LISTING_PHOTOS);
-
-    // Every real (uploaded or AI-generated) photo arrives here as an inline
-    // `url(data:...)` CSS value; saveImageIfInline() writes it to a real file
-    // under uploads/ and rewrites the value to point at that file instead.
-    // A seed-style gradient (never produced by the real Sell form) passes
-    // through unchanged. `fields.image` (the cover field on `listings`
-    // itself) is always identical to `images[0].css` from the client, so it
-    // reuses the same already-saved file rather than writing the bytes twice.
-    // File writes happen here, OUTSIDE the DB transaction below -- a
-    // transaction can't roll back bytes already written to disk, so there's
-    // nothing to gain by including them, and every DB write immediately
-    // below is what actually needs to be atomic.
-    let images;
+    let gallery;
     try {
-      images = await storeListingImages(rawImages, id, req.currentUser.id);
+      gallery = await storeListingImages(fields.images, id, req.currentUser.id);
     } catch (error) {
       res.status(400).json({
         error: error.message || "The image could not be stored.",
@@ -976,7 +973,8 @@ function createApiRouter(db, options = {}) {
       });
       return;
     }
-    const coverCss = images[0] ? images[0].css : "";
+    const { images, createdFiles } = gallery;
+    const coverCss = images[0].css;
 
     const insertListing = db.prepare(
       `INSERT INTO listings
@@ -994,7 +992,7 @@ function createApiRouter(db, options = {}) {
       images.forEach((image, index) => persistListingImageRow(id, index, image));
     });
 
-    createListing({
+    const listingFields = {
       id,
       title: fields.title || "",
       category: fields.category || null,
@@ -1016,7 +1014,7 @@ function createApiRouter(db, options = {}) {
       posted: fields.posted || "",
       postedAt: fields.postedAt || Date.now(),
       freshness: fields.freshness || "",
-      aiPhoto: fields.aiPhoto ? 1 : 0,
+      aiPhoto: images[0].aiGenerated ? 1 : 0,
       image: coverCss,
       description: fields.description || "",
       // NM-A14: seller identity is server-derived from the real session, not
@@ -1030,7 +1028,13 @@ function createApiRouter(db, options = {}) {
       status: LISTING_STATUSES.has(fields.status) ? fields.status : "active",
       sourceUrl: normalizedSourceUrl.value,
       createdAt: Date.now()
-    });
+    };
+    try {
+      createListing(listingFields);
+    } catch (error) {
+      createdFiles.forEach(deleteFileIfLocal);
+      throw error;
+    }
 
     const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(id);
     res.json(rowToListing(db, row));
@@ -1111,46 +1115,6 @@ function createApiRouter(db, options = {}) {
       columnFields.subtype = normalized.value;
     }
 
-    // Editing photos replaces the whole set: new inline (uploaded/AI) photos
-    // are written to real files, already-file-backed photos pass through
-    // unchanged, and any OLD file no longer present in the new set is
-    // unlinked from disk so editing doesn't leave orphaned photos behind.
-    if (Array.isArray(rawImages)) {
-      const oldImages = db.prepare("SELECT css FROM listing_images WHERE listing_id = ?").all(req.params.id);
-      let newImages;
-      try {
-        newImages = await storeListingImages(
-          rawImages.slice(0, MAX_LISTING_PHOTOS),
-          req.params.id,
-          req.currentUser.id
-        );
-      } catch (error) {
-        res.status(400).json({
-          error: error.message || "The image could not be stored.",
-          code: error.code || "IMAGE_STORAGE_FAILED"
-        });
-        return;
-      }
-      const newCssSet = new Set(newImages.map((image) => image.css));
-      oldImages.forEach((old) => {
-        if (!newCssSet.has(old.css)) deleteFileIfLocal(old.css);
-      });
-
-      // Deployment-readiness audit finding: this replace-the-whole-set DELETE
-      // + INSERT loop ran unguarded -- a crash mid-way left a listing with no
-      // images or a mismatched cover. Real file deletes above are
-      // deliberately outside this transaction (not rollback-able either way);
-      // the DB writes below are what actually needs to be atomic.
-      const replaceImages = db.transaction((imagesToInsert) => {
-        db.prepare("DELETE FROM listing_images WHERE listing_id = ?").run(req.params.id);
-        imagesToInsert.forEach((image, index) => persistListingImageRow(req.params.id, index, image));
-      });
-      replaceImages(newImages);
-
-      columnFields.image = newImages[0] ? newImages[0].css : "";
-      columnFields.aiPhoto = Boolean(newImages[0] && newImages[0].aiGenerated);
-    }
-
     if (columnFields.status && !LISTING_STATUSES.has(columnFields.status)) delete columnFields.status;
 
     // Owner path: same two rules as create -- admins pass, advertisers wait
@@ -1170,6 +1134,23 @@ function createApiRouter(db, options = {}) {
       columnFields.sourceUrl = ownerSourceUrl.value;
     }
 
+    let gallery;
+    let oldImages = [];
+    if (rawImages !== undefined) {
+      oldImages = db.prepare("SELECT css FROM listing_images WHERE listing_id = ? ORDER BY position").all(req.params.id).map((row) => row.css);
+      const retained = new Set([...oldImages, existing.image]);
+      try {
+        gallery = await storeListingImages(rawImages, req.params.id, req.currentUser.id, retained);
+      } catch (error) {
+        res.status(400).json({ error: error.message, code: error.code || "IMAGE_STORAGE_FAILED" });
+        return;
+      }
+      columnFields.image = gallery.images[0].css;
+      columnFields.aiPhoto = gallery.images[0].aiGenerated;
+    } else if ("image" in columnFields || "aiPhoto" in columnFields) {
+      res.status(400).json({ error: "Replace photos using a gallery of 2 to 6 images.", code: "INVALID_PHOTO_COUNT" });
+      return;
+    }
     const setClauses = [];
     const params = {};
     for (const [field, value] of Object.entries(columnFields)) {
@@ -1179,9 +1160,34 @@ function createApiRouter(db, options = {}) {
       params[field] = LISTING_BOOLEAN_FIELDS.has(field) ? (value ? 1 : 0) : value;
     }
 
-    if (setClauses.length > 0) {
-      params.id = req.params.id;
-      db.prepare(`UPDATE listings SET ${setClauses.join(", ")} WHERE id = @id`).run(params);
+    try {
+      db.transaction(() => {
+        if (gallery) {
+          const current = db.prepare("SELECT css FROM listing_images WHERE listing_id = ? ORDER BY position").all(req.params.id);
+          if (current.length !== oldImages.length || current.some((row, i) => row.css !== oldImages[i])) {
+            throw Object.assign(new Error("This gallery was updated. Reload the listing and try again."), { code: "GALLERY_CHANGED" });
+          }
+          db.prepare("DELETE FROM listing_images WHERE listing_id = ?").run(req.params.id);
+          gallery.images.forEach((image, index) => persistListingImageRow(req.params.id, index, image));
+        }
+        if (setClauses.length > 0) {
+          params.id = req.params.id;
+          db.prepare(`UPDATE listings SET ${setClauses.join(", ")} WHERE id = @id`).run(params);
+        }
+      })();
+    } catch (error) {
+      if (gallery) gallery.createdFiles.forEach(deleteFileIfLocal);
+      if (error.code === "GALLERY_CHANGED") {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      throw error;
+    }
+    if (gallery) {
+      const currentFiles = new Set(gallery.images.map((image) => image.css));
+      for (const css of new Set([...oldImages, existing.image])) {
+        if (css && !currentFiles.has(css)) deleteFileIfLocal(css);
+      }
     }
 
     const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id);

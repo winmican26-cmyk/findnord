@@ -1026,7 +1026,7 @@ assert.match(imageStorageJs, /INLINE_DATA_URL_PATTERN/, "must recognize the exac
 assert.doesNotMatch(imageStorageJs, /require\("(?:aws-sdk|@aws-sdk)/, "Phase 2 is local disk only -- no cloud storage yet");
 
 assert.match(apiJs, /const \{ saveImageIfInline, deleteFileIfLocal \} = createImageStorage\(options\.uploadsDir\)/, "the listings endpoint must actually use the file-storage helper");
-assert.match(apiJs, /await saveImageRecord\(input\.css, `\$\{listingId\}-\$\{index\}-\$\{Date\.now\(\)\}`/, "every uploaded/AI photo must be optimized and written to a real file, not stored inline");
+assert.match(apiJs, /await saveImageRecord\(input\.css, `\$\{listingId\}-\$\{index\}-\$\{randomUUID\(\)\}`/, "every uploaded/AI photo must be optimized and written to a real file, not stored inline");
 assert.match(imageStorageJs, /const MAX_IMAGE_BYTES = 1_000_000;/, "the server must enforce a hard sub-1MB file limit independently of the browser");
 assert.match(imageStorageJs, /outputMetadata\.width !== inputMetadata\.width \|\| outputMetadata\.height !== inputMetadata\.height/, "compression must preserve pixel dimensions");
 assert.doesNotMatch(apiJs, /image: fields\.image \|\| ""/, "the listing's cover field must go through file storage too, not store the client's raw (possibly inline) value directly");
@@ -1463,11 +1463,11 @@ class FakeFileReader {
   }
 }
 
-function makeFakeCanvas() {
-  const validJpeg = Buffer.from(
+const validJpeg = Buffer.from(
     "/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAwT/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCbAFAH/9k=",
     "base64"
   );
+function makeFakeCanvas() {
   function paddedValidJpeg(targetBytes) {
     const parts = [validJpeg.subarray(0, 2)];
     let remaining = Math.max(0, targetBytes - validJpeg.length);
@@ -2179,6 +2179,10 @@ async function loginTestUser(email, password) {
   return context.submitAuthForm("auth", "login");
 }
 
+const testListingPhotos = () => Array.from({ length: 2 }, () => ({
+  css: `url(data:image/jpeg;base64,${validJpeg.toString("base64")}) center/cover no-repeat`
+}));
+
 const DEFAULT_TEST_PASSWORD = "correcthorse1";
 
 // A real account with its OWN session, entirely outside testCookieJar (the
@@ -2381,7 +2385,7 @@ assert.equal(context.formatListingPrice({ price: "", country: "Sweden" }), "Set 
 // fields are missing (no photo, no title yet). This must be checked BEFORE
 // auth, so a guest still gets useful field-level feedback.
 await context.publishListing();
-assert.match(elements["sell-validation"].textContent, /Add at least 1 photo\./);
+assert.match(elements["sell-validation"].textContent, /2–6 photos/);
 assert.match(elements["sell-validation"].textContent, /Add a title\./);
 assert.equal(elements["sell-validation"].classList.contains("success"), false);
 assert.equal(elements["result-count"].textContent, "66 listings", "a failed publish must not add a listing");
@@ -2389,6 +2393,7 @@ assert.equal(elements["auth-modal"].hidden, true, "auth gate must not fire befor
 
 // Fill out a valid listing. As a signed-out guest, publishing must be
 // blocked by the auth gate rather than actually publishing (NM-A4).
+await uploadFakePhoto();
 await uploadFakePhoto();
 elements["sell-title-input"].value = "Test kayak, barely used";
 elements["sell-price-input"].value = "900";
@@ -2966,6 +2971,7 @@ context.resetFilters();
 // filtering -- it has to be treated as "unknown," not "out of range."
 await registerTestUser("Legacy Lister", "legacy-lister@example.com", DEFAULT_TEST_PASSWORD);
 await uploadFakePhoto();
+await uploadFakePhoto();
 elements["sell-title-input"].value = "Listing with no region on record";
 elements["sell-price-input"].value = "100";
 elements["sell-category-select"].value = "Free Items";
@@ -3225,6 +3231,7 @@ assert.equal(context.getMyListings().length, 0);
 // Publish a real listing as this signed-in user.
 context.resetSellForm();
 await uploadFakePhoto();
+await uploadFakePhoto();
 elements["sell-title-input"].value = "Analytics test bicycle";
 elements["sell-price-input"].value = "1200";
 elements["sell-category-select"].value = "Sports & Outdoor";
@@ -3307,6 +3314,7 @@ assert.match(css, /\.profile-avatar\s*{[^}]*background: var\(--country-primary\)
 
 async function publishTestListing(sellerName, sellerEmail, title) {
   await registerTestUser(sellerName, sellerEmail, DEFAULT_TEST_PASSWORD);
+  await uploadFakePhoto();
   await uploadFakePhoto();
   elements["sell-title-input"].value = title;
   elements["sell-price-input"].value = "300";
@@ -3716,6 +3724,7 @@ const boostedListingSnapshot = context.getMyListings().find((item) => item.id ==
 await context.signOutUser();
 await registerTestUser("Ranking Test Publisher", "ranking-test-publisher@example.com", DEFAULT_TEST_PASSWORD);
 await uploadFakePhoto();
+await uploadFakePhoto();
 elements["sell-title-input"].value = "Newer Unboosted Listing";
 elements["sell-price-input"].value = "5000";
 elements["sell-category-select"].value = "Free Items";
@@ -3787,6 +3796,7 @@ assert.match(elements["analytics-content"].innerHTML, /<strong>1<\/strong><span>
 
 async function publishAndBoostListing(sellerName, sellerEmail, title, packageId) {
   await registerTestUser(sellerName, sellerEmail, DEFAULT_TEST_PASSWORD);
+  await uploadFakePhoto();
   await uploadFakePhoto();
   elements["sell-title-input"].value = title;
   elements["sell-price-input"].value = "300";
@@ -3884,6 +3894,7 @@ assert.ok(
 // Analytics counts were just checked above and must not be disturbed).
 context.resetSellForm();
 await uploadFakePhoto("W300H300");
+await uploadFakePhoto("W200H200");
 elements["sell-title-input"].value = "Vintage record player";
 elements["sell-price-input"].value = "800";
 elements["sell-category-select"].value = "Electronics";
@@ -3905,12 +3916,13 @@ assert.equal(elements["sell-title-input"].value, "Vintage record player");
 assert.equal(elements["sell-price-input"].value, "800");
 assert.equal(elements["sell-location-input"].value, "Test District");
 assert.equal(elements["sell-description-input"].value, "A listing dedicated to testing edit, status, and delete.");
-assert.equal((elements["sell-photo-grid"].innerHTML.match(/class="photo-tile"/g) || []).length, 1, "the existing photo must be prefilled into the photo grid");
+assert.equal((elements["sell-photo-grid"].innerHTML.match(/class="photo-tile"/g) || []).length, 2, "the existing photos must be prefilled into the photo grid");
 
 // Editing must respect the same 6-photo cap, compression, and Make Cover as creating.
 await uploadFakePhoto("W300H300");
-assert.equal((elements["sell-photo-grid"].innerHTML.match(/class="photo-tile"/g) || []).length, 2, "a newly added photo must join the existing ones, still governed by the 6-photo cap");
-context.setSellPhotoCover(1);
+assert.equal((elements["sell-photo-grid"].innerHTML.match(/class="photo-tile"/g) || []).length, 3, "a newly added photo must join the existing ones, still governed by the 6-photo cap");
+context.setSellPhotoCover(2);
+context.removeSellPhoto(2);
 
 elements["sell-title-input"].value = "Vintage record player, price drop";
 elements["sell-price-input"].value = "650";
@@ -4286,6 +4298,7 @@ elements["settings-home-country-select"].value = "Finland";
 elements["settings-home-region-input"].value = "Uusimaa";
 await context.saveSettings();
 await uploadFakePhoto();
+await uploadFakePhoto();
 elements["sell-title-input"].value = "Helsinki Bicycle";
 elements["sell-price-input"].value = "1200";
 elements["sell-category-select"].value = "Sports & Outdoor";
@@ -4355,6 +4368,7 @@ assert.equal(elements["active-location"].textContent, "Oslo, Norway", "saving a 
 // The core bug this atom fixes: publishing a listing while BROWSING Norway
 // must stamp the seller's real saved home country (Denmark), never
 // whatever they merely happen to be browsing.
+await uploadFakePhoto();
 await uploadFakePhoto();
 elements["sell-title-input"].value = "BLA06 Test Listing";
 elements["sell-price-input"].value = "500";
@@ -5046,6 +5060,46 @@ async function fireSequentially(requestFactories) {
   return responses;
 }
 
+// Seller galleries are constrained at the API boundary, even without the Sell form.
+{
+  const owner = await registerRealUserDirectly("Photo limits", "photo-limits@example.com", DEFAULT_TEST_PASSWORD);
+  const post = (body, cookie = owner.cookie) => fetch(`${serverOrigin}/api/listings`, {
+    method: "POST", headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ title: "Test desk", category: "Home & Furniture", ...body })
+  });
+  const image = testListingPhotos()[0];
+  const countRows = () => testDb.prepare("SELECT COUNT(*) AS n FROM listings").get().n;
+  const before = countRows();
+  assert.equal((await post({ images: [image, image] }, "")).status, 401);
+  for (const body of [{}, { image: image.css }, { images: [] }, { images: [image] }, { images: Array(7).fill(image) }]) {
+    const response = await post(body);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "INVALID_PHOTO_COUNT");
+  }
+  assert.equal((await post({ images: [image, { css: "linear-gradient(red, blue)" }] })).status, 400);
+  assert.equal(countRows(), before);
+  const created = await post({ images: [image, image] });
+  assert.equal(created.status, 200);
+  const listing = await created.json();
+  assert.equal(listing.images.length, 2);
+  const patch = (body) => fetch(`${serverOrigin}/api/listings/${listing.id}`, {
+    method: "PATCH", headers: { "content-type": "application/json", cookie: owner.cookie },
+    body: JSON.stringify(body)
+  });
+  for (const images of [null, [], [image], Array(7).fill(image), [listing.images[0], { css: "url(/uploads/unowned.jpg)" }]]) {
+    assert.equal((await patch({ images })).status, 400);
+  }
+  assert.equal((await post({ images: listing.images })).status, 400, "new listings cannot borrow existing upload references");
+  assert.equal((await patch({ images: [listing.images[0], { css: "url(data:image/jpeg;base64,YmFk)" }] })).status, 400);
+  const storedPath = listing.images[0].css.match(/url\(([^)]+)\)/)[1];
+  assert.equal((await fetch(serverOrigin + storedPath)).status, 200, "a failed replacement keeps the retained file");
+  assert.equal((await patch({ images: Array(6).fill(image) })).status, 200);
+  testDb.prepare("DELETE FROM listing_images WHERE listing_id = ? AND position > 0").run(listing.id);
+  const legacy = await patch({ title: "Legacy desk" });
+  assert.equal(legacy.status, 200);
+  assert.equal((await legacy.json()).images.length, 1, "editing text preserves a legacy one-photo gallery");
+}
+
 const nma24UserA = await registerRealUserDirectly("NMA24 Rate Limit A", "nma24-ratelimit-a@example.com", DEFAULT_TEST_PASSWORD);
 const nma24UserB = await registerRealUserDirectly("NMA24 Rate Limit B", "nma24-ratelimit-b@example.com", DEFAULT_TEST_PASSWORD);
 
@@ -5057,7 +5111,7 @@ const nma24ListingResponses = await fireSequentially(
       fetch(`${serverOrigin}/api/listings`, {
         method: "POST",
         headers: { "content-type": "application/json", cookie: nma24UserA.cookie },
-        body: JSON.stringify({ title: `NMA24 Listing ${i}`, category: "Electronics", price: "100", country: "Sweden" })
+        body: JSON.stringify({ images: testListingPhotos(), title: `NMA24 Listing ${i}`, category: "Electronics", price: "100", country: "Sweden" })
       })
   )
 );
@@ -5076,7 +5130,7 @@ assert.equal((await nma24ListingResponses[20].json()).code, "RATE_LIMITED");
 const nma24UserBListingResponse = await fetch(`${serverOrigin}/api/listings`, {
   method: "POST",
   headers: { "content-type": "application/json", cookie: nma24UserB.cookie },
-  body: JSON.stringify({ title: "NMA24 User B's own listing", category: "Electronics", price: "50", country: "Sweden" })
+  body: JSON.stringify({ images: testListingPhotos(), title: "NMA24 User B's own listing", category: "Electronics", price: "50", country: "Sweden" })
 });
 assert.equal(nma24UserBListingResponse.status, 200, "a DIFFERENT account sharing the SAME IP must have its own untouched budget");
 
@@ -5107,7 +5161,7 @@ resetRateLimiterState();
   const cleanListingResponse = await fetch(`${serverOrigin}/api/listings`, {
     method: "POST",
     headers: { "content-type": "application/json", cookie: nma24UserA.cookie },
-    body: JSON.stringify({ title: "Vintage oak dining table", category: "Home & Furniture", price: "1200", country: "Sweden", description: "Solid oak, excellent condition" })
+    body: JSON.stringify({ images: testListingPhotos(), title: "Vintage oak dining table", category: "Home & Furniture", price: "1200", country: "Sweden", description: "Solid oak, excellent condition" })
   });
   assert.equal(cleanListingResponse.status, 200, "a clean listing with no prohibited content must succeed normally");
 }
@@ -5656,7 +5710,7 @@ console.log("PASS: NM-A25 fresh page loads -- a real, direct (non-client-side-na
         price: "100",
         country: "Sweden",
         subtype,
-        images: [{ css: "linear-gradient(135deg, #b48762, #f2d9b7)", aiGenerated: false }]
+        images: testListingPhotos()
       })
     });
 
@@ -5683,7 +5737,7 @@ console.log("PASS: NM-A25 fresh page loads -- a real, direct (non-client-side-na
   const realSubtypeRes = await fetch(`${serverOrigin}/api/listings`, {
     method: "POST",
     headers: { "content-type": "application/json", cookie: categoryOwner.cookie },
-    body: JSON.stringify({ title: "Normal car", category: "Vehicles", price: "500", country: "Sweden", subtype: "Cars" })
+    body: JSON.stringify({ images: testListingPhotos(), title: "Normal car", category: "Vehicles", price: "500", country: "Sweden", subtype: "Cars" })
   });
   assert.equal(realSubtypeRes.status, 200, "...while a genuine option for that same category still publishes normally");
 
@@ -6271,7 +6325,7 @@ console.log("PASS: NM-A25 fresh page loads -- a real, direct (non-client-side-na
       fetch(`${serverOrigin}/api/listings`, {
         method: "POST",
         headers: { "content-type": "application/json", cookie },
-        body: JSON.stringify({ price: "800", country: "Sweden", ...body })
+        body: JSON.stringify({ images: testListingPhotos(), price: "800", country: "Sweden", ...body })
       });
 
     const lockedCreate = await phase2Create(phase2SellerCookie, {
