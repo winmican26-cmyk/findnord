@@ -16,6 +16,7 @@
 const crypto = require("node:crypto");
 const express = require("express");
 const { makeId } = require("./db");
+const { createSqliteAdapter } = require("./database-adapter");
 const { verifyGoogleIdToken } = require("./google-auth");
 const { rateLimiter } = require("./rate-limit");
 const { SESClient, SendEmailCommand } = require("@aws-sdk/client-ses");
@@ -49,6 +50,30 @@ const PHONE_PATTERN = /^[0-9+()\- ]{6,20}$/;
 // scripts/api.js rather than imported from app.js (a browser-only file).
 const VALID_HOME_COUNTRIES = ["Sweden", "Norway", "Denmark", "Finland", "Iceland"];
 
+const sqliteAdapters = new WeakMap();
+const AUTH_USER_COLUMNS = "id, name, email, phone, home_country, home_region, is_admin";
+
+function authDatabase(db) {
+  if (db.dialect) return db;
+  if (!sqliteAdapters.has(db)) sqliteAdapters.set(db, createSqliteAdapter(db));
+  return sqliteAdapters.get(db);
+}
+
+async function getAuthUser(db, userId) {
+  return rowToAuthUser(await db.get(`SELECT ${AUTH_USER_COLUMNS} FROM users WHERE id = ?`, [userId]));
+}
+
+function getLockedUser(db, statement, params) {
+  // SQLite transactions already reserve their single writer at BEGIN IMMEDIATE.
+  return db.get(db.dialect === "postgres" ? `${statement} FOR UPDATE` : statement, params);
+}
+
+async function signIn(db, userId, email) {
+  await syncAdminFlag(db, userId, email);
+  const token = await createSession(db, userId);
+  return { token, user: await getAuthUser(db, userId) };
+}
+
 function rowToAuthUser(row) {
   if (!row) return null;
   return {
@@ -66,9 +91,9 @@ function rowToAuthUser(row) {
 // `is_admin` in sync with ADMIN_EMAIL without ever trusting the CLIENT to
 // say who's an admin. A no-op for every other account, and a no-op again
 // once already set (idempotent, like every other migration/sync in this app).
-function syncAdminFlag(db, userId, email) {
+async function syncAdminFlag(db, userId, email) {
   if (!ADMIN_EMAIL || !email || email.toLowerCase() !== ADMIN_EMAIL) return;
-  db.prepare("UPDATE users SET is_admin = 1 WHERE id = ? AND is_admin = 0").run(userId);
+  await db.run("UPDATE users SET is_admin = 1 WHERE id = ? AND is_admin = 0", [userId]);
 }
 
 // NM-A21: applied per-route, exactly like requireSession -- an admin route
@@ -129,43 +154,44 @@ function verifyToken(token, storedHash) {
 // SQLite, and the cookie survives in the browser, independently of either
 // process staying alive. ---
 
-function createSession(db, userId) {
+async function createSession(db, userId) {
   const token = crypto.randomBytes(32).toString("hex");
   const tokenHash = hashToken(token);
   const now = Date.now();
   // Store the hash, not the plain token. The cookie still gets the plain token.
-  db.prepare("INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run(tokenHash, userId, now, now + SESSION_DURATION_MS);
+  await authDatabase(db).run("INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)", [tokenHash, userId, now, now + SESSION_DURATION_MS]);
   return token;
 }
 
-function getUserBySessionToken(db, token) {
+async function getUserBySessionToken(db, token) {
   if (!token) return null;
-  const tokenHash = hashToken(token);
-  const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(tokenHash);
-  if (!session || session.expires_at < Date.now()) return null;
-  const user = db.prepare("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = ?").get(session.user_id);
+  const user = await authDatabase(db).get(`
+    SELECT users.id, name, email, phone, home_country, home_region, is_admin
+    FROM sessions JOIN users ON sessions.user_id = users.id
+    WHERE sessions.id = ? AND expires_at >= ?
+  `, [hashToken(token), Date.now()]);
   return rowToAuthUser(user);
 }
 
-function deleteSession(db, token) {
-  if (token) db.prepare("DELETE FROM sessions WHERE id = ?").run(hashToken(token));
+async function deleteSession(db, token) {
+  if (token) await authDatabase(db).run("DELETE FROM sessions WHERE id = ?", [hashToken(token)]);
 }
 
 // --- NM-A23: Password reset -- a real, single-use, expiring token, the
 // same "the random value itself is the row's id" shape createSession
 // already uses for sessions. ---
 
-function createPasswordResetToken(db, userId) {
+async function createPasswordResetToken(db, userId) {
   const token = crypto.randomBytes(32).toString("hex");
   const tokenHash = hashToken(token);
   const now = Date.now();
   // Store the hash, not the plain token. The email still gets the plain token.
-  db.prepare("INSERT INTO password_reset_tokens (token, user_id, expires_at, used_at, created_at) VALUES (?, ?, ?, NULL, ?)").run(
+  await authDatabase(db).run("INSERT INTO password_reset_tokens (token, user_id, expires_at, used_at, created_at) VALUES (?, ?, ?, NULL, ?)", [
     tokenHash,
     userId,
     now + RESET_TOKEN_DURATION_MS,
     now
-  );
+  ]);
   return token;
 }
 
@@ -335,10 +361,11 @@ function serializeExpiredSessionCookie() {
 // Runs on every request: attaches req.currentUser (or null) from the real
 // session cookie. Never blocks -- browsing stays open to everyone.
 function attachSession(db) {
-  return (req, res, next) => {
+  const database = authDatabase(db);
+  return async (req, res, next) => {
     const cookies = parseCookies(req.headers.cookie);
     req.sessionToken = cookies[SESSION_COOKIE_NAME] || null;
-    req.currentUser = getUserBySessionToken(db, req.sessionToken);
+    req.currentUser = await getUserBySessionToken(database, req.sessionToken);
     next();
   };
 }
@@ -363,12 +390,13 @@ function requireSession(req, res, next) {
 // of a real Google Cloud OAuth client, which this project's dev/test
 // environment does not have (see EVIDENCE.md).
 function createAuthRouter(db, options = {}) {
+  const database = authDatabase(db);
   const router = express.Router();
   router.use(express.json({ limit: "10kb" }));
   const googleClientId = options.googleClientId !== undefined ? options.googleClientId : process.env.GOOGLE_CLIENT_ID || null;
   const verifyGoogle = options.verifyGoogleIdToken || verifyGoogleIdToken;
 
-  router.post("/register", registerRateLimiter, (req, res) => {
+  router.post("/register", registerRateLimiter, async (req, res) => {
     const body = req.body || {};
     const name = String(body.name || "").trim();
     const email = String(body.email || "").trim().toLowerCase();
@@ -391,45 +419,44 @@ function createAuthRouter(db, options = {}) {
       res.status(400).json({ error: "You must confirm you're at least 18 to create an account.", code: "AGE_NOT_CONFIRMED" });
       return;
     }
-    const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
-    if (existing) {
+    const id = makeId("user");
+    const passwordHash = hashPassword(password);
+    const session = await database.transaction(async (tx) => {
+      const { changes } = await tx.run(`
+        INSERT INTO users (id, name, email, guest, password_hash, created_at)
+        VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT (email) WHERE email != '' DO NOTHING
+      `, [id, name, email, passwordHash, Date.now()]);
+      return changes ? signIn(tx, id, email) : null;
+    });
+    if (!session) {
       res.status(409).json({ error: "That email is already registered.", code: "EMAIL_TAKEN" });
       return;
     }
 
-    const id = makeId("user");
-    db.prepare("INSERT INTO users (id, name, email, guest, password_hash, created_at) VALUES (?, ?, ?, 0, ?, ?)").run(
-      id,
-      name,
-      email,
-      hashPassword(password),
-      Date.now()
-    );
-    syncAdminFlag(db, id, email);
-    const token = createSession(db, id);
-    res.setHeader("Set-Cookie", serializeSessionCookie(token));
-    res.status(201).json(rowToAuthUser(db.prepare("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = ?").get(id)));
+    res.setHeader("Set-Cookie", serializeSessionCookie(session.token));
+    res.status(201).json(session.user);
   });
 
-  router.post("/login", loginRateLimiter, (req, res) => {
+  router.post("/login", loginRateLimiter, async (req, res) => {
     const body = req.body || {};
     const email = String(body.email || "").trim().toLowerCase();
     const password = typeof body.password === "string" ? body.password : "";
 
-    const user = email ? db.prepare("SELECT * FROM users WHERE email = ?").get(email) : null;
-    if (!user || !verifyPassword(password, user.password_hash)) {
+    const session = email && await database.transaction(async (tx) => {
+      const user = await getLockedUser(tx, "SELECT id, email, password_hash FROM users WHERE email = ?", [email]);
+      return user && verifyPassword(password, user.password_hash) ? signIn(tx, user.id, user.email) : null;
+    });
+    if (!session) {
       res.status(401).json({ error: "Incorrect email or password.", code: "INVALID_CREDENTIALS" });
       return;
     }
 
-    syncAdminFlag(db, user.id, user.email);
-    const token = createSession(db, user.id);
-    res.setHeader("Set-Cookie", serializeSessionCookie(token));
-    res.json(rowToAuthUser(db.prepare("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = ?").get(user.id)));
+    res.setHeader("Set-Cookie", serializeSessionCookie(session.token));
+    res.json(session.user);
   });
 
-  router.post("/logout", (req, res) => {
-    deleteSession(db, req.sessionToken);
+  router.post("/logout", async (req, res) => {
+    await deleteSession(database, req.sessionToken);
     res.setHeader("Set-Cookie", serializeExpiredSessionCookie());
     res.json({ success: true });
   });
@@ -444,17 +471,19 @@ function createAuthRouter(db, options = {}) {
   // resolves to a real account. Never branch the status code, the message,
   // or even the response TIMING (no extra work is done for a hit vs. a
   // miss beyond the token insert itself) on account existence.
-  router.post("/forgot-password", forgotPasswordRateLimiter, (req, res) => {
+  router.post("/forgot-password", forgotPasswordRateLimiter, async (req, res) => {
     const email = String((req.body || {}).email || "").trim().toLowerCase();
-    const user = email ? db.prepare("SELECT id, email FROM users WHERE email = ?").get(email) : null;
-    if (user) {
-      const token = createPasswordResetToken(db, user.id);
+    const reset = email && await database.transaction(async (tx) => {
+      const user = await getLockedUser(tx, "SELECT id, email FROM users WHERE email = ?", [email]);
+      return user ? { email: user.email, token: await createPasswordResetToken(tx, user.id) } : null;
+    });
+    if (reset) {
       // NM-A25: a real route (`/reset-password/:token`), not a query-string
       // stopgap -- see app.js's parseRoute/applyRoute and server.js's
       // matching `/reset-password/:token` route, which both serve and
       // (client-side) parse this exact same URL shape.
-      const resetUrl = `${req.protocol}://${req.get("host")}/reset-password/${token}`;
-      sendResetEmail(user.email, resetUrl);
+      const resetUrl = `${req.protocol}://${req.get("host")}/reset-password/${reset.token}`;
+      sendResetEmail(reset.email, resetUrl);
     }
     res.status(200).json({ message: "If that email exists, we've sent a reset link." });
   });
@@ -468,58 +497,41 @@ function createAuthRouter(db, options = {}) {
   // console-logged link sendResetEmail produced), so revealing "this
   // account has no password" at this point leaks nothing about any OTHER
   // email address the way answering it at /forgot-password would.
-  router.post("/reset-password", resetPasswordRateLimiter, (req, res) => {
+  router.post("/reset-password", resetPasswordRateLimiter, async (req, res) => {
     const body = req.body || {};
     const token = typeof body.token === "string" ? body.token : "";
     const password = typeof body.password === "string" ? body.password : "";
     const tokenHash = hashToken(token);
-    const tokenRow = token ? db.prepare("SELECT * FROM password_reset_tokens WHERE token = ?").get(tokenHash) : null;
-    if (!tokenRow) {
-      res.status(400).json({ error: "This reset link is invalid.", code: "INVALID_RESET_TOKEN" });
-      return;
-    }
-    if (tokenRow.used_at) {
-      res.status(400).json({ error: "This reset link has already been used.", code: "RESET_TOKEN_USED" });
-      return;
-    }
-    if (tokenRow.expires_at < Date.now()) {
-      res.status(400).json({ error: "This reset link has expired. Request a new one.", code: "RESET_TOKEN_EXPIRED" });
-      return;
-    }
+    const invalid = { error: "This reset link is invalid.", code: "INVALID_RESET_TOKEN" };
+    const tokenOwner = token && await database.get("SELECT user_id FROM password_reset_tokens WHERE token = ?", [tokenHash]);
+    const failure = tokenOwner ? await database.transaction(async (tx) => {
+      // Take the account lock before re-reading the token. Sign-in, reset and
+      // erasure take the same lock, so old credentials cannot mint a new session.
+      const user = await getLockedUser(tx, "SELECT id, password_hash FROM users WHERE id = ?", [tokenOwner.user_id]);
+      const tokenRow = await tx.get("SELECT expires_at, used_at FROM password_reset_tokens WHERE token = ?", [tokenHash]);
+      if (!user || !tokenRow) return invalid;
+      if (tokenRow.used_at != null) return { error: "This reset link has already been used.", code: "RESET_TOKEN_USED" };
+      const now = Date.now();
+      if (tokenRow.expires_at < now) return { error: "This reset link has expired. Request a new one.", code: "RESET_TOKEN_EXPIRED" };
+      if (!user.password_hash) {
+        await tx.run("UPDATE password_reset_tokens SET used_at = ? WHERE token = ?", [now, tokenHash]);
+        return {
+          error: "This account signs in with Google — there's no password to reset. Try \"Continue with Google\" instead.",
+          code: "GOOGLE_ACCOUNT_NO_PASSWORD"
+        };
+      }
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        return { error: "Password must be at least 8 characters.", code: "PASSWORD_TOO_SHORT" };
+      }
 
-    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(tokenRow.user_id);
-    if (!user) {
-      res.status(400).json({ error: "This reset link is invalid.", code: "INVALID_RESET_TOKEN" });
-      return;
-    }
+      await tx.run("UPDATE users SET password_hash = ? WHERE id = ?", [hashPassword(password), user.id]);
+      await tx.run("UPDATE password_reset_tokens SET used_at = ? WHERE token = ?", [now, tokenHash]);
+      await tx.run("DELETE FROM sessions WHERE user_id = ?", [user.id]);
+      return null;
+    }) : invalid;
 
-    if (!user.password_hash) {
-      // The reset attempt is resolved either way -- consume the token here
-      // too, rather than leaving it usable for repeated probing.
-      db.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE token = ?").run(Date.now(), tokenHash);
-      res.status(400).json({
-        error: "This account signs in with Google — there's no password to reset. Try \"Continue with Google\" instead.",
-        code: "GOOGLE_ACCOUNT_NO_PASSWORD"
-      });
-      return;
-    }
-
-    if (password.length < MIN_PASSWORD_LENGTH) {
-      res.status(400).json({ error: "Password must be at least 8 characters.", code: "PASSWORD_TOO_SHORT" });
-      return;
-    }
-
-    const now = Date.now();
-    db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(password), user.id);
-    db.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE token = ?").run(now, tokenHash);
-    // NM-A23 requirement 3: a password reset is a real security event -- every
-    // existing session for this user dies, everywhere (not just the device
-    // that requested the reset), forcing a genuine re-login rather than
-    // leaving an old or compromised session alive after the account owner
-    // just proved control of the account and changed its password.
-    db.prepare("DELETE FROM sessions WHERE user_id = ?").run(user.id);
-
-    res.status(200).json({ success: true });
+    if (failure) res.status(400).json(failure);
+    else res.status(200).json({ success: true });
   });
 
   // NM-A21 follow-up: real Settings under Profile -- a signed-in user can
@@ -528,7 +540,7 @@ function createAuthRouter(db, options = {}) {
   // re-verification, out of scope for this small addition). `name` isn't
   // touched by this route; only phone, keeping this a narrow, real update
   // rather than a general "edit anything" endpoint.
-  router.patch("/me", requireSession, (req, res) => {
+  router.patch("/me", requireSession, async (req, res) => {
     const body = req.body || {};
     const rawPhone = body.phone;
     if (rawPhone !== undefined && rawPhone !== "" && !PHONE_PATTERN.test(String(rawPhone))) {
@@ -544,16 +556,20 @@ function createAuthRouter(db, options = {}) {
       res.status(400).json({ error: "That's not a real supported country.", code: "INVALID_HOME_COUNTRY" });
       return;
     }
-    const phone = rawPhone === undefined ? req.currentUser.phone : String(rawPhone).trim();
-    const homeCountry = rawHomeCountry === undefined ? req.currentUser.homeCountry : rawHomeCountry;
-    const homeRegion = body.homeRegion === undefined ? req.currentUser.homeRegion : String(body.homeRegion).trim();
-    db.prepare("UPDATE users SET phone = ?, home_country = ?, home_region = ? WHERE id = ?").run(
-      phone || null,
-      homeCountry || null,
-      homeRegion || null,
-      req.currentUser.id
-    );
-    res.json(rowToAuthUser(db.prepare("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = ?").get(req.currentUser.id)));
+    const user = await database.transaction(async (tx) => {
+      await getLockedUser(tx, "SELECT id FROM users WHERE id = ?", [req.currentUser.id]);
+      const current = await getUserBySessionToken(tx, req.sessionToken);
+      if (!current) return null;
+      const phone = rawPhone === undefined ? current.phone : String(rawPhone).trim();
+      const homeCountry = rawHomeCountry === undefined ? current.homeCountry : rawHomeCountry;
+      const homeRegion = body.homeRegion === undefined ? current.homeRegion : String(body.homeRegion).trim();
+      await tx.run("UPDATE users SET phone = ?, home_country = ?, home_region = ? WHERE id = ?", [
+        phone || null, homeCountry || null, homeRegion || null, current.id
+      ]);
+      return getAuthUser(tx, current.id);
+    });
+    if (!user) res.status(401).json({ error: "Sign in required.", code: "AUTH_REQUIRED" });
+    else res.json(user);
   });
 
   // Deployment-readiness audit finding: the Data Subject Rights page
@@ -562,20 +578,18 @@ function createAuthRouter(db, options = {}) {
   // export of everything this account's own id/email touches -- no human
   // in the loop required, though the DSR page's emailed request path still
   // works too for anyone who prefers it.
-  router.get("/me/export", requireSession, (req, res) => {
+  router.get("/me/export", requireSession, async (req, res) => {
     const userId = req.currentUser.id;
-    const profileRow = db.prepare("SELECT id, name, email, phone, home_country, home_region, created_at FROM users WHERE id = ?").get(userId);
-    const listings = db.prepare("SELECT * FROM listings WHERE seller_id = ?").all(userId);
+    const profileRow = await database.get("SELECT id, name, email, phone, home_country, home_region, created_at FROM users WHERE id = ?", [userId]);
+    const listings = await database.all("SELECT * FROM listings WHERE seller_id = ?", [userId]);
     const listingIds = listings.map((listing) => listing.id);
     const listingImages = listingIds.length
-      ? db.prepare(`SELECT * FROM listing_images WHERE listing_id IN (${listingIds.map(() => "?").join(",")})`).all(...listingIds)
+      ? await database.all(`SELECT * FROM listing_images WHERE listing_id IN (${listingIds.map(() => "?").join(",")})`, listingIds)
       : [];
-    const conversationIds = db
-      .prepare("SELECT conversation_id FROM conversation_participants WHERE user_id = ?")
-      .all(userId)
-      .map((row) => row.conversation_id);
+    const participants = await database.all("SELECT conversation_id FROM conversation_participants WHERE user_id = ?", [userId]);
+    const conversationIds = participants.map((row) => row.conversation_id);
     const conversations = conversationIds.length
-      ? db.prepare(`SELECT * FROM conversations WHERE id IN (${conversationIds.map(() => "?").join(",")})`).all(...conversationIds)
+      ? await database.all(`SELECT * FROM conversations WHERE id IN (${conversationIds.map(() => "?").join(",")})`, conversationIds)
       : [];
     // Every message IN a conversation this account is part of -- not just
     // ones they personally sent -- because a full "export everything I can
@@ -583,13 +597,13 @@ function createAuthRouter(db, options = {}) {
     // messages FROM the other participant are still tagged with their own
     // sender_id, not attributed to this account.
     const messages = conversationIds.length
-      ? db.prepare(`SELECT * FROM messages WHERE conversation_id IN (${conversationIds.map(() => "?").join(",")}) ORDER BY sent_at ASC`).all(...conversationIds)
+      ? await database.all(`SELECT * FROM messages WHERE conversation_id IN (${conversationIds.map(() => "?").join(",")}) ORDER BY sent_at ASC`, conversationIds)
       : [];
-    const reviewsWritten = db.prepare("SELECT * FROM reviews WHERE reviewer_id = ?").all(userId);
-    const reviewsReceived = db.prepare("SELECT * FROM reviews WHERE reviewee_id = ?").all(userId);
-    const savedItems = db.prepare("SELECT * FROM saved_items WHERE user_id = ?").all(userId);
-    const reportsFiled = db.prepare("SELECT * FROM reports WHERE reporter_id = ?").all(userId);
-    const blocks = db.prepare("SELECT blocked_id, created_at FROM blocks WHERE blocker_id = ?").all(userId);
+    const reviewsWritten = await database.all("SELECT * FROM reviews WHERE reviewer_id = ?", [userId]);
+    const reviewsReceived = await database.all("SELECT * FROM reviews WHERE reviewee_id = ?", [userId]);
+    const savedItems = await database.all("SELECT * FROM saved_items WHERE user_id = ?", [userId]);
+    const reportsFiled = await database.all("SELECT * FROM reports WHERE reporter_id = ?", [userId]);
+    const blocks = await database.all("SELECT blocked_id, created_at FROM blocks WHERE blocker_id = ?", [userId]);
 
     res.setHeader("Content-Disposition", `attachment; filename="findnord-data-export-${userId}.json"`);
     res.json({
@@ -626,32 +640,38 @@ function createAuthRouter(db, options = {}) {
   // real GDPR erasure of personal data without orphaning shared records.
   // Reviews already resolve a missing/anonymized reviewer name via a LEFT
   // JOIN fallback (see rowToReview) -- no separate fix needed there.
-  router.delete("/me", requireSession, (req, res) => {
+  router.delete("/me", requireSession, async (req, res) => {
     const body = req.body || {};
-    const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.currentUser.id);
-    if (row && row.password_hash) {
-      const password = typeof body.password === "string" ? body.password : "";
-      if (!verifyPassword(password, row.password_hash)) {
-        res.status(401).json({ error: "That password isn't correct.", code: "INVALID_PASSWORD" });
-        return;
+    const userId = req.currentUser.id;
+    const failure = await database.transaction(async (tx) => {
+      const row = await getLockedUser(tx, "SELECT password_hash FROM users WHERE id = ?", [userId]);
+      if (!row || !await getUserBySessionToken(tx, req.sessionToken)) {
+        return { error: "Sign in required.", code: "AUTH_REQUIRED" };
       }
-    }
+      const password = typeof body.password === "string" ? body.password : "";
+      if (row.password_hash && !verifyPassword(password, row.password_hash)) {
+        return { error: "That password isn't correct.", code: "INVALID_PASSWORD" };
+      }
 
-    const anonymizedEmail = `deleted-${req.currentUser.id}@deleted.findnord.invalid`;
-    const deleteAccount = db.transaction(() => {
-      db.prepare(
-        "UPDATE users SET name = 'Deleted user', email = ?, phone = NULL, password_hash = NULL, google_id = NULL, home_country = NULL, home_region = NULL WHERE id = ?"
-      ).run(anonymizedEmail, req.currentUser.id);
+      const anonymizedEmail = `deleted-${userId}@deleted.findnord.invalid`;
+      await tx.run(
+        "UPDATE users SET name = 'Deleted user', email = ?, phone = NULL, password_hash = NULL, google_id = NULL, home_country = NULL, home_region = NULL WHERE id = ?",
+        [anonymizedEmail, userId]
+      );
       // Listings' own `seller` display name is denormalized at publish time
       // (see scripts/api.js's POST /listings) -- update it too, or old
       // listings would keep showing the real name forever.
-      db.prepare("UPDATE listings SET seller = 'Deleted user' WHERE seller_id = ?").run(req.currentUser.id);
-      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(req.currentUser.id);
-      db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(req.currentUser.id);
-      db.prepare("DELETE FROM saved_items WHERE user_id = ?").run(req.currentUser.id);
-      db.prepare("DELETE FROM blocks WHERE blocker_id = ?").run(req.currentUser.id);
+      await tx.run("UPDATE listings SET seller = 'Deleted user' WHERE seller_id = ?", [userId]);
+      await tx.run("DELETE FROM sessions WHERE user_id = ?", [userId]);
+      await tx.run("DELETE FROM password_reset_tokens WHERE user_id = ?", [userId]);
+      await tx.run("DELETE FROM saved_items WHERE user_id = ?", [userId]);
+      await tx.run("DELETE FROM blocks WHERE blocker_id = ?", [userId]);
+      return null;
     });
-    deleteAccount();
+    if (failure) {
+      res.status(401).json(failure);
+      return;
+    }
 
     res.setHeader("Set-Cookie", serializeExpiredSessionCookie());
     res.status(200).json({ success: true });
@@ -683,34 +703,40 @@ function createAuthRouter(db, options = {}) {
       return;
     }
 
-    let user = db.prepare("SELECT id, name, email FROM users WHERE google_id = ?").get(googleUser.googleId);
-    if (!user) {
+    const session = await database.transaction(async (tx) => {
+      const byGoogleId = () => getLockedUser(tx, "SELECT id, email FROM users WHERE google_id = ?", [googleUser.googleId]);
+      const linked = await byGoogleId();
+      if (linked) return signIn(tx, linked.id, linked.email);
+
+      const id = makeId("user");
+      const { changes } = await tx.run(`
+        INSERT INTO users (id, name, email, guest, password_hash, google_id, created_at)
+        VALUES (?, ?, ?, 0, NULL, ?, ?) ON CONFLICT DO NOTHING
+      `, [id, googleUser.name, googleUser.email, googleUser.googleId, Date.now()]);
+      if (changes) return signIn(tx, id, googleUser.email);
+
+      const concurrentLink = await byGoogleId();
+      if (concurrentLink) return signIn(tx, concurrentLink.id, concurrentLink.email);
+
       // "Log in an existing user if the Google email is already registered"
       // (NM-A15 requirement 3): a real account that previously signed up
       // with email + password gets its google_id linked on, rather than a
       // second, duplicate account being created for the same person. Its
       // password (if any) is untouched -- either sign-in method keeps working.
-      const existingByEmail = db.prepare("SELECT id, name, email FROM users WHERE email = ?").get(googleUser.email);
-      if (existingByEmail) {
-        db.prepare("UPDATE users SET google_id = ? WHERE id = ?").run(googleUser.googleId, existingByEmail.id);
-        user = existingByEmail;
-      } else {
-        const id = makeId("user");
-        db.prepare("INSERT INTO users (id, name, email, guest, password_hash, google_id, created_at) VALUES (?, ?, ?, 0, NULL, ?, ?)").run(
-          id,
-          googleUser.name,
-          googleUser.email,
-          googleUser.googleId,
-          Date.now()
-        );
-        user = { id, name: googleUser.name, email: googleUser.email };
+      const existing = await getLockedUser(tx, "SELECT id, email, google_id FROM users WHERE email = ?", [googleUser.email]);
+      if (!existing || (existing.google_id != null && existing.google_id !== googleUser.googleId)) return null;
+      if (existing.google_id == null) {
+        await tx.run("UPDATE users SET google_id = ? WHERE id = ?", [googleUser.googleId, existing.id]);
       }
+      return signIn(tx, existing.id, existing.email);
+    });
+    if (!session) {
+      res.status(409).json({ error: "That email is linked to a different Google account.", code: "GOOGLE_ACCOUNT_CONFLICT" });
+      return;
     }
 
-    syncAdminFlag(db, user.id, user.email);
-    const token = createSession(db, user.id);
-    res.setHeader("Set-Cookie", serializeSessionCookie(token));
-    res.json(rowToAuthUser(db.prepare("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = ?").get(user.id)));
+    res.setHeader("Set-Cookie", serializeSessionCookie(session.token));
+    res.json(session.user);
   });
 
   return router;

@@ -1103,8 +1103,10 @@ assert.match(authJs, /code: "INVALID_CREDENTIALS"/, "a wrong password must be a 
 // still never the password hash, just via a shared shaping function
 // instead of a hand-typed object literal at each call site.
 assert.match(authJs, /function rowToAuthUser\(row\)/);
-assert.match(authJs, /res\.status\(201\)\.json\(rowToAuthUser\(db\.prepare\("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = \?"\)\.get\(id\)\)\);/, "the register response must never echo the password or its hash back");
-assert.match(authJs, /res\.json\(rowToAuthUser\(db\.prepare\("SELECT id, name, email, phone, home_country, home_region, is_admin FROM users WHERE id = \?"\)\.get\(user\.id\)\)\);/, "the login response must never echo the password or its hash back");
+assert.match(authJs, /const AUTH_USER_COLUMNS = "id, name, email, phone, home_country, home_region, is_admin";/, "public session responses must select only safe account fields");
+assert.match(authJs, /return \{ token, user: await getAuthUser\(db, userId\) \};/, "the session must include only the public account fields");
+assert.match(authJs, /res\.status\(201\)\.json\(session\.user\);/, "registration must return the public account fields");
+assert.match(authJs, /res\.json\(session\.user\);/, "sign-in must return the public account fields");
 
 // --- NM-A21: admin/settings auth-layer pieces ---
 assert.match(authJs, /const ADMIN_EMAIL = process\.env\.ADMIN_EMAIL/, "the designated admin must be named by a real env var, the same ops-controlled-setting pattern as every other real flag in this app");
@@ -1225,7 +1227,7 @@ assert.match(authJs, /DELETE FROM sessions WHERE user_id = \?/, "a real password
 // The forgot-password response itself must never branch on whether the
 // account exists -- this asserts the literal response shape is unconditional.
 {
-  const forgotRouteMatch = /router\.post\("\/forgot-password", forgotPasswordRateLimiter, \(req, res\) => \{([\s\S]*?)\n {2}\}\);/.exec(authJs);
+  const forgotRouteMatch = /router\.post\("\/forgot-password", forgotPasswordRateLimiter, async \(req, res\) => \{([\s\S]*?)\n {2}\}\);/.exec(authJs);
   assert.ok(forgotRouteMatch, "the forgot-password route must exist");
   assert.match(forgotRouteMatch[1], /res\.status\(200\)\.json\(\{ message: "If that email exists, we've sent a reset link\." \}\);/, "the final response line must run unconditionally, not inside the if(user) branch");
   assert.doesNotMatch(forgotRouteMatch[1], /res\.status\(40[0-9]\)/, "forgot-password must never return a 4xx for any input shape -- that would itself leak account existence");
@@ -4814,10 +4816,14 @@ const tooShortRes = await resetPasswordRequest(resetToken, "short");
 assert.equal(tooShortRes.status, 400);
 assert.equal((await tooShortRes.json()).code, "PASSWORD_TOO_SHORT");
 
-// The real reset itself.
-const realResetRes = await resetPasswordRequest(resetToken, "brandnewpassword1");
-assert.equal(realResetRes.status, 200);
-assert.equal((await realResetRes.json()).success, true);
+// Two concurrent attempts can consume the same token only once.
+const resetAttempts = await Promise.all([
+  resetPasswordRequest(resetToken, "brandnewpassword1"),
+  resetPasswordRequest(resetToken, "brandnewpassword1")
+]);
+assert.deepEqual(resetAttempts.map((attempt) => attempt.status).sort(), [200, 400]);
+assert.equal((await resetAttempts.find((attempt) => attempt.status === 200).json()).success, true);
+assert.equal((await resetAttempts.find((attempt) => attempt.status === 400).json()).code, "RESET_TOKEN_USED");
 
 // Requirement: the OLD session, captured before the reset, must now be dead.
 const meAfterReset = await (await fetch(`${serverOrigin}/api/auth/me`, { headers: { cookie: resetFlowUser.cookie } })).json();
@@ -4837,11 +4843,6 @@ const newPasswordLogin = await fetch(`${serverOrigin}/api/auth/login`, {
 });
 assert.equal(newPasswordLogin.status, 200);
 assert.equal((await newPasswordLogin.json()).email, "nma23-reset@example.com");
-
-// Requirement: a single-use token rejected on reuse.
-const reuseRes = await resetPasswordRequest(resetToken, "anotherpassword1");
-assert.equal(reuseRes.status, 400);
-assert.equal((await reuseRes.json()).code, "RESET_TOKEN_USED");
 
 // Requirement: an expired token rejected. The suite can't wait 45 real
 // minutes, so `testDb` (the real handle behind the real server) backdates
