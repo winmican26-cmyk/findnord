@@ -7,6 +7,7 @@
     "node": ">=22.0.0 <23.0.0"
   },
   "scripts": {
+    "build:netlify": "node scripts/build-netlify.js",
     "test": "node tests/image-storage.js && node tests/e2e.js",
     "test:image-storage": "node tests/image-storage.js",
     "serve": "node scripts/server.js",

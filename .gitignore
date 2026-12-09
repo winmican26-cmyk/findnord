@@ -3,6 +3,7 @@ server.log
 data/
 uploads/*
 !uploads/.gitkeep
+/.netlify-publish/
 
 # Installed dependencies
 node_modules/
