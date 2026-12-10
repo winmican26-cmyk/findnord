@@ -65,6 +65,43 @@ async function main() {
     assert.equal(smallRecord.width, 320);
     assert.equal(smallRecord.height, 180);
 
+    const truncatedPng = smallPng.subarray(0, Math.floor(smallPng.length / 2));
+    assert.equal((await sharp(truncatedPng).metadata()).width, 320, "corrupt fixture retains readable headers");
+    const beforeInvalid = fs.readdirSync(uploadsDir).sort();
+    await assert.rejects(
+      storage.saveImageRecord(`url(data:image/png;base64,${truncatedPng.toString("base64")})`, "truncated"),
+      (error) => error.code === "INVALID_IMAGE"
+    );
+    assert.deepEqual(fs.readdirSync(uploadsDir).sort(), beforeInvalid, "corrupt uploads leave no files");
+
+    const originalRename = fs.renameSync;
+    try {
+      fs.renameSync = () => { throw Object.assign(new Error("Injected rename failure"), { code: "EIO" }); };
+      await assert.rejects(
+        storage.saveImageRecord(`url(data:image/png;base64,${smallPng.toString("base64")})`, "small-product"),
+        /Injected rename failure/
+      );
+    } finally {
+      fs.renameSync = originalRename;
+    }
+    assert.deepEqual(fs.readdirSync(uploadsDir).sort(), beforeInvalid, "failed rename removes only its temporary file");
+    assert.deepEqual(fs.readFileSync(path.join(uploadsDir, smallRecord.storageKey)), smallPng, "existing photo survives a failed replacement");
+    const originalWrite = fs.writeFileSync;
+    try {
+      fs.writeFileSync = (descriptor, buffer) => {
+        originalWrite(descriptor, buffer.subarray(0, 10));
+        throw Object.assign(new Error("Injected partial write failure"), { code: "EIO" });
+      };
+      await assert.rejects(
+        storage.saveImageRecord(`url(data:image/png;base64,${smallPng.toString("base64")})`, "small-product"),
+        /Injected partial write failure/
+      );
+    } finally {
+      fs.writeFileSync = originalWrite;
+    }
+    assert.deepEqual(fs.readdirSync(uploadsDir).sort(), beforeInvalid, "failed writes remove their partial temporary file");
+    assert.deepEqual(fs.readFileSync(path.join(uploadsDir, smallRecord.storageKey)), smallPng);
+
     const mismatchedRecord = await storage.saveImageRecord(
       `url(data:image/jpeg;base64,${smallPng.toString("base64")}) center/cover no-repeat`,
       "mismatched-product",

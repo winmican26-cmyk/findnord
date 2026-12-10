@@ -5077,6 +5077,11 @@ async function fireSequentially(requestFactories) {
     assert.equal((await response.json()).code, "INVALID_PHOTO_COUNT");
   }
   assert.equal((await post({ images: [image, { css: "linear-gradient(red, blue)" }] })).status, 400);
+  const png = await require("sharp")({ create: { width: 100, height: 100, channels: 3, background: "red" } }).png().toBuffer();
+  const truncated = png.subarray(0, Math.floor(png.length / 2));
+  assert.equal((await require("sharp")(truncated).metadata()).width, 100);
+  const unreadableImage = { css: `url(data:image/png;base64,${truncated.toString("base64")})` };
+  assert.equal((await post({ images: [image, unreadableImage] })).status, 400, "readable headers do not make a truncated photo valid");
   assert.equal(countRows(), before);
   const created = await post({ images: [image, image] });
   assert.equal(created.status, 200);

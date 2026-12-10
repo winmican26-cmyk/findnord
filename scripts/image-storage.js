@@ -46,7 +46,11 @@ function safeFilenameBase(value) {
 
 async function readableMetadata(buffer, strict = false) {
   try {
-    const metadata = await sharp(buffer, { animated: true, limitInputPixels: 80_000_000 }).metadata();
+    const decoder = sharp(buffer, { animated: true, limitInputPixels: 80_000_000, failOn: "warning" });
+    const metadata = await decoder.metadata();
+    // Headers can survive a truncated payload. Force a bounded full pixel
+    // decode before accepting uploaded or retained listing photographs.
+    if (strict) await decoder.stats();
     return {
       width: Number.isFinite(metadata.width) ? metadata.width : null,
       height: Number.isFinite(metadata.height) ? metadata.height : null,
@@ -133,7 +137,7 @@ function createImageStorage(uploadsDir) {
     }
 
     const buffer = fs.readFileSync(filePath);
-    const dimensions = await readableMetadata(buffer);
+    const dimensions = await readableMetadata(buffer, true);
     const extension = path.extname(storageKey).slice(1).toLowerCase();
     const mimeType = Object.entries(MIME_EXTENSIONS).find(([, ext]) => ext === extension)?.[0] || null;
     return {
@@ -184,10 +188,25 @@ function createImageStorage(uploadsDir) {
     const extension = MIME_EXTENSIONS[outputMimeType];
     const fileName = `${safeFilenameBase(filenameBase)}.${extension}`;
     const filePath = path.join(resolvedDir, fileName);
-    const tempPath = `${filePath}.${process.pid}.tmp`;
+    const tempPath = `${filePath}.${crypto.randomUUID()}.tmp`;
     ensureUploadsDir();
-    fs.writeFileSync(tempPath, outputBuffer);
-    fs.renameSync(tempPath, filePath);
+    let descriptor;
+    let createdTemp = false;
+    try {
+      descriptor = fs.openSync(tempPath, "wx");
+      createdTemp = true;
+      fs.writeFileSync(descriptor, outputBuffer);
+      fs.closeSync(descriptor);
+      descriptor = undefined;
+      fs.renameSync(tempPath, filePath);
+    } finally {
+      if (descriptor !== undefined) fs.closeSync(descriptor);
+      if (createdTemp) {
+        try { fs.unlinkSync(tempPath); } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }
+    }
 
     return {
       css: `url(/uploads/${fileName})${suffix}`,
