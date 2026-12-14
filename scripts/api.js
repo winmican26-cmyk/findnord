@@ -8,6 +8,7 @@ const { randomUUID } = require("node:crypto");
 const { categories } = require("../db/seed-data");
 const { makeId } = require("./db");
 const { createImageStorage } = require("./image-storage");
+const { asDatabase } = require("./database-adapter");
 const { requireSession, requireAdmin } = require("./auth");
 const { rateLimiter } = require("./rate-limit");
 const { cleanReviewText } = require("./review-moderation");
@@ -91,19 +92,19 @@ const REPORT_REASONS = new Set(["prohibited_item", "scam_or_fraud", "inappropria
 // "you're blocked" error that would just invite arguing about it) and keeps
 // the check a single, simple, real query rather than two directional ones
 // scattered across every message-sending call site.
-function isBlockedPair(db, userIdA, userIdB) {
+async function isBlockedPair(db, userIdA, userIdB) {
   if (!userIdA || !userIdB) return false;
-  const row = db
+  const row = (await db
     .prepare(
       "SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?) LIMIT 1"
     )
-    .get(userIdA, userIdB, userIdB, userIdA);
+    .get(userIdA, userIdB, userIdB, userIdA));
   return Boolean(row);
 }
 
-function ratingSummaryForUser(db, userId) {
+async function ratingSummaryForUser(db, userId) {
   if (!userId) return { average: null, count: 0 };
-  const row = db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average FROM reviews WHERE reviewee_id = ?").get(userId);
+  const row = (await db.prepare("SELECT COUNT(*) AS count, AVG(rating) AS average FROM reviews WHERE reviewee_id = ?").get(userId));
   return {
     average: row && row.count ? Number(row.average.toFixed(1)) : null,
     count: row ? row.count : 0
@@ -124,8 +125,8 @@ function rowToReview(row) {
   };
 }
 
-function recentReviewsForUser(db, userId, limit = 5) {
-  return db
+async function recentReviewsForUser(db, userId, limit = 5) {
+  return (await db
     .prepare(
       `SELECT reviews.*, users.name AS reviewer_name, listings.title AS listing_title
        FROM reviews
@@ -135,14 +136,14 @@ function recentReviewsForUser(db, userId, limit = 5) {
        ORDER BY reviews.created_at DESC
        LIMIT ?`
     )
-    .all(userId, limit)
+    .all(userId, limit))
     .map(rowToReview);
 }
 
-function rowToListing(db, row) {
-  const images = db
+async function rowToListing(db, row) {
+  const images = (await db
     .prepare("SELECT css, ai_generated FROM listing_images WHERE listing_id = ? ORDER BY position ASC")
-    .all(row.id)
+    .all(row.id))
     .map((image) => ({ css: image.css, aiGenerated: Boolean(image.ai_generated) }));
 
   return {
@@ -167,7 +168,7 @@ function rowToListing(db, row) {
     sellerId: row.seller_id || null,
     sellerType: row.seller_type,
     trust: row.trust,
-    sellerRating: ratingSummaryForUser(db, row.seller_id),
+    sellerRating: await ratingSummaryForUser(db, row.seller_id),
     // NM-A18: `sponsored` is now DERIVED from a real expiry, recomputed on
     // every read -- an expired boost stops being "Sponsored" the instant
     // its time is up, with no cron job or background task needed. The raw
@@ -193,12 +194,12 @@ function rowToListing(db, row) {
 // password_hash, or the raw google_id (only a derived `verified` boolean),
 // since this is served to anyone, including signed-out guests (requirement
 // 6), not just the account's own owner.
-function rowToPublicProfile(db, row) {
-  const activeListings = db
+async function rowToPublicProfile(db, row) {
+  const listingRows = await db
     .prepare("SELECT * FROM listings WHERE seller_id = ? AND status = 'active' ORDER BY posted_at DESC")
-    .all(row.id)
-    .map((listingRow) => rowToListing(db, listingRow));
-  const rating = ratingSummaryForUser(db, row.id);
+    .all(row.id);
+  const activeListings = await Promise.all(listingRows.map((listingRow) => rowToListing(db, listingRow)));
+  const rating = await ratingSummaryForUser(db, row.id);
   return {
     id: row.id,
     name: row.name,
@@ -210,24 +211,24 @@ function rowToPublicProfile(db, row) {
     // (documents, phone, manual review) is explicitly deferred to NM-A17.
     verified: Boolean(row.google_id),
     rating,
-    reviews: recentReviewsForUser(db, row.id),
+    reviews: await recentReviewsForUser(db, row.id),
     activeListingCount: activeListings.length,
     listings: activeListings
   };
 }
 
-function conversationParticipantIds(db, conversationId) {
-  return db
+async function conversationParticipantIds(db, conversationId) {
+  return (await db
     .prepare("SELECT user_id FROM conversation_participants WHERE conversation_id = ?")
-    .all(conversationId)
+    .all(conversationId))
     .map((row) => row.user_id);
 }
 
-function rowToConversation(db, row) {
+async function rowToConversation(db, row) {
   return {
     id: row.id,
     listingId: row.listing_id,
-    participantIds: conversationParticipantIds(db, row.id),
+    participantIds: await conversationParticipantIds(db, row.id),
     createdAt: row.created_at
   };
 }
@@ -320,12 +321,12 @@ function normalizeSourceUrl(raw) {
 // A seller passes only for their own listing while a Stripe-paid boost is
 // active. `boost_paid_at` is written exclusively by the verified Stripe
 // webhook; free promotional boosts never create a paid entitlement.
-function sourceUrlPermissionError(user, db, listingId) {
+async function sourceUrlPermissionError(user, db, listingId) {
   if (user && user.isAdmin) return null;
   if (user && listingId) {
-    const paid = db.prepare(
+    const paid = (await db.prepare(
       "SELECT 1 FROM listings WHERE id = ? AND seller_id = ? AND boost_paid_at IS NOT NULL AND boost_expires_at > ?"
-    ).get(listingId, user.id, Date.now());
+    ).get(listingId, user.id, Date.now()));
     if (paid) return null;
   }
   return {
@@ -433,19 +434,20 @@ const reportCreateRateLimiter = rateLimiter({
 });
 
 function createApiRouter(db, options = {}) {
-  const { saveImageIfInline, deleteFileIfLocal } = createImageStorage(options.uploadsDir);
-  const { saveImageRecord } = createImageStorage(options.uploadsDir);
+  db = asDatabase(db);
+  const imageStorage = options.imageStorage || createImageStorage(options.uploadsDir);
+  const { saveImageIfInline, deleteFileIfLocal, saveImageRecord } = imageStorage;
   void saveImageIfInline; // retained as the backwards-compatible storage API
   const router = express.Router();
 
-  const insertListingImage = db.prepare(`
+  const insertListingImageSql = `
     INSERT INTO listing_images
       (listing_id, position, css, ai_generated, mime_type, byte_size, width, height, sha256, storage_key, source_type, uploaded_by, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
-  function persistListingImageRow(listingId, position, image) {
-    insertListingImage.run(
+  async function persistListingImageRow(listingId, position, image, database = db) {
+    await database.run(insertListingImageSql, [
       listingId,
       position,
       image.css,
@@ -459,7 +461,7 @@ function createApiRouter(db, options = {}) {
       image.sourceType,
       image.uploadedBy,
       image.createdAt
-    );
+    ]);
   }
 
   // Existing images can only be retained from the gallery being edited.
@@ -494,7 +496,7 @@ function createApiRouter(db, options = {}) {
       }
       return { images, createdFiles };
     } catch (error) {
-      createdFiles.forEach(deleteFileIfLocal);
+      await Promise.all(createdFiles.map(deleteFileIfLocal));
       throw error;
     }
   }
@@ -504,7 +506,7 @@ function createApiRouter(db, options = {}) {
   // BEFORE the generic express.json() parser below, with its own raw-body
   // middleware, so this one route never gets JSON-parsed-and-re-serialized
   // (which would no longer match the signature) like everything after it does.
-  router.post("/boost/stripe-webhook", express.raw({ type: "application/json" }), (req, res) => {
+  router.post("/boost/stripe-webhook", express.raw({ type: "application/json" }), async (req, res) => {
     const secret = stripeWebhookSecret();
     if (!secret) {
       res.status(503).json({ error: "Stripe webhook is not configured on this server.", code: "STRIPE_NOT_CONFIGURED" });
@@ -525,7 +527,7 @@ function createApiRouter(db, options = {}) {
       const pkg = findBoostPackage(packageId);
       if (listingId && pkg) {
         const expiresAt = Date.now() + boostDurationMs(pkg);
-        db.prepare("UPDATE listings SET sponsored = 1, boost_expires_at = ?, boost_package = ?, boost_paid_at = ? WHERE id = ?").run(expiresAt, pkg.id, Date.now(), listingId);
+        (await db.prepare("UPDATE listings SET sponsored = 1, boost_expires_at = ?, boost_package = ?, boost_paid_at = ? WHERE id = ?").run(expiresAt, pkg.id, Date.now(), listingId));
       }
     }
     res.json({ received: true });
@@ -550,9 +552,9 @@ function createApiRouter(db, options = {}) {
   // --- Public seller profiles (NM-A16). No requireSession: guests can view
   // any real seller's public profile (requirement 6), same as browsing
   // listings needs no account. ---
-  router.get("/users/:id/profile", (req, res) => {
-    const row = db.prepare("SELECT id, name, created_at, google_id FROM users WHERE id = ?").get(req.params.id);
-    res.json(row ? rowToPublicProfile(db, row) : null);
+  router.get("/users/:id/profile", async (req, res) => {
+    const row = (await db.prepare("SELECT id, name, created_at, google_id FROM users WHERE id = ?").get(req.params.id));
+    res.json(row ? await rowToPublicProfile(db, row) : null);
   });
 
   // Once a reviewer's strike count reaches this, they are permanently
@@ -562,12 +564,12 @@ function createApiRouter(db, options = {}) {
 
   // --- Reviews & Ratings (NM-A17). Guests can read them through public
   // listings/profiles, but writes are tied to the real session user. ---
-  router.post("/reviews", requireSession, (req, res) => {
+  router.post("/reviews", requireSession, async (req, res) => {
     const fields = req.body || {};
     const rating = Number(fields.rating);
     const rawText = String(fields.text || "").trim().slice(0, 240);
-    const listing = db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(fields.listingId);
-    const reviewee = db.prepare("SELECT id FROM users WHERE id = ?").get(fields.revieweeId);
+    const listing = (await db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(fields.listingId));
+    const reviewee = (await db.prepare("SELECT id FROM users WHERE id = ?").get(fields.revieweeId));
 
     if (!listing || !reviewee) {
       res.status(404).json({ error: "Review target could not be found.", code: "REVIEW_TARGET_NOT_FOUND" });
@@ -585,7 +587,7 @@ function createApiRouter(db, options = {}) {
     // A user already banned from reviewing is rejected outright, before
     // even looking at this submission's content -- the ban is about the
     // ACCOUNT, not this specific piece of text.
-    const reviewerAccount = db.prepare("SELECT review_banned FROM users WHERE id = ?").get(req.currentUser.id);
+    const reviewerAccount = (await db.prepare("SELECT review_banned FROM users WHERE id = ?").get(req.currentUser.id));
     if (reviewerAccount && reviewerAccount.review_banned) {
       res.status(403).json({ error: "You are no longer allowed to leave reviews.", code: "REVIEW_BANNED" });
       return;
@@ -598,27 +600,27 @@ function createApiRouter(db, options = {}) {
     const { cleaned: text, matched } = cleanReviewText(rawText);
     let moderated = false;
     if (matched) {
-      const currentStrikes = db.prepare("SELECT review_strikes FROM users WHERE id = ?").get(req.currentUser.id).review_strikes || 0;
+      const currentStrikes = (await db.prepare("SELECT review_strikes FROM users WHERE id = ?").get(req.currentUser.id)).review_strikes || 0;
       const newStrikes = currentStrikes + 1;
       if (newStrikes >= REVIEW_BAN_STRIKE_THRESHOLD) {
-        db.prepare("UPDATE users SET review_strikes = ?, review_banned = 1 WHERE id = ?").run(newStrikes, req.currentUser.id);
+        (await db.prepare("UPDATE users SET review_strikes = ?, review_banned = 1 WHERE id = ?").run(newStrikes, req.currentUser.id));
         res.status(403).json({
           error: "Your review contained inappropriate language. Repeated violations have blocked your account from leaving reviews.",
           code: "REVIEW_BANNED_NOW"
         });
         return;
       }
-      db.prepare("UPDATE users SET review_strikes = ? WHERE id = ?").run(newStrikes, req.currentUser.id);
+      (await db.prepare("UPDATE users SET review_strikes = ? WHERE id = ?").run(newStrikes, req.currentUser.id));
       moderated = true;
     }
 
     const id = makeId("review");
     const createdAt = Date.now();
     try {
-      db.prepare(
+      (await db.prepare(
         `INSERT INTO reviews (id, listing_id, reviewer_id, reviewee_id, rating, text, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(id, listing.id, req.currentUser.id, reviewee.id, rating, text, createdAt);
+      ).run(id, listing.id, req.currentUser.id, reviewee.id, rating, text, createdAt));
     } catch (error) {
       if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
         res.status(409).json({ error: "You already reviewed this user for this listing.", code: "DUPLICATE_REVIEW" });
@@ -627,7 +629,7 @@ function createApiRouter(db, options = {}) {
       throw error;
     }
 
-    const row = db
+    const row = (await db
       .prepare(
         `SELECT reviews.*, users.name AS reviewer_name, listings.title AS listing_title
          FROM reviews
@@ -635,7 +637,7 @@ function createApiRouter(db, options = {}) {
          LEFT JOIN listings ON listings.id = reviews.listing_id
          WHERE reviews.id = ?`
       )
-      .get(id);
+      .get(id));
     res.status(201).json({ ...rowToReview(row), moderated });
   });
 
@@ -663,8 +665,8 @@ function createApiRouter(db, options = {}) {
   // free/sealed launch policy, or any deployment that simply never flips
   // the flag). Real ownership-checked, same pattern as every other listing
   // mutation in this file.
-  router.post("/listings/:id/boost", requireSession, (req, res) => {
-    const listing = db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(req.params.id);
+  router.post("/listings/:id/boost", requireSession, async (req, res) => {
+    const listing = (await db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(req.params.id));
     if (!listing) {
       res.status(404).json({ error: "Listing not found.", code: "LISTING_NOT_FOUND" });
       return;
@@ -684,16 +686,16 @@ function createApiRouter(db, options = {}) {
     }
 
     const expiresAt = Date.now() + boostDurationMs(pkg);
-    db.prepare("UPDATE listings SET sponsored = 1, boost_expires_at = ?, boost_package = ?, boost_paid_at = NULL WHERE id = ?").run(expiresAt, pkg.id, listing.id);
-    const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(listing.id);
-    res.json(rowToListing(db, row));
+    (await db.prepare("UPDATE listings SET sponsored = 1, boost_expires_at = ?, boost_package = ?, boost_paid_at = NULL WHERE id = ?").run(expiresAt, pkg.id, listing.id));
+    const row = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(listing.id));
+    res.json(await rowToListing(db, row));
   });
 
   // A seller can always cancel their own boost early, regardless of the
   // payments flag -- this is not itself a payment action, just turning the
   // feature off.
-  router.post("/listings/:id/unboost", requireSession, (req, res) => {
-    const listing = db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(req.params.id);
+  router.post("/listings/:id/unboost", requireSession, async (req, res) => {
+    const listing = (await db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(req.params.id));
     if (!listing) {
       res.status(404).json({ error: "Listing not found.", code: "LISTING_NOT_FOUND" });
       return;
@@ -702,9 +704,9 @@ function createApiRouter(db, options = {}) {
       res.status(403).json({ error: "You can only unboost your own listings.", code: "NOT_YOUR_LISTING" });
       return;
     }
-    db.prepare("UPDATE listings SET sponsored = 0, boost_expires_at = NULL, boost_package = NULL, boost_paid_at = NULL WHERE id = ?").run(listing.id);
-    const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(listing.id);
-    res.json(rowToListing(db, row));
+    (await db.prepare("UPDATE listings SET sponsored = 0, boost_expires_at = NULL, boost_package = NULL, boost_paid_at = NULL WHERE id = ?").run(listing.id));
+    const row = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(listing.id));
+    res.json(await rowToListing(db, row));
   });
 
   // Paid-path: creates a real Stripe Checkout Session (test-mode is simply
@@ -718,7 +720,7 @@ function createApiRouter(db, options = {}) {
       res.status(400).json({ error: "Boost payments are not enabled on this server.", code: "PAYMENTS_DISABLED" });
       return;
     }
-    const listing = db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(req.params.id);
+    const listing = (await db.prepare("SELECT id, seller_id FROM listings WHERE id = ?").get(req.params.id));
     if (!listing) {
       res.status(404).json({ error: "Listing not found.", code: "LISTING_NOT_FOUND" });
       return;
@@ -748,7 +750,7 @@ function createApiRouter(db, options = {}) {
   // Accepts query params: limit, offset, category, country, status, q (search),
   // sort (newest|price_asc|price_desc|nearest), scope (Nearby|Country|All Nordics),
   // lat/lng (for distance sorting), seller_id
-  router.get("/listings", (req, res) => {
+  router.get("/listings", async (req, res) => {
     const {
       limit = "10000",
       offset = "0",
@@ -842,12 +844,12 @@ function createApiRouter(db, options = {}) {
     `;
 
     params.push(lim, off);
-    const rows = db.prepare(sql).all(...params);
+    const rows = (await db.prepare(sql).all(...params));
 
     // Also get total count for pagination metadata
     const countSql = `SELECT COUNT(*) as total FROM listings l ${whereClause}`;
     const countParams = params.slice(0, -2); // Remove limit/offset
-    const { total } = db.prepare(countSql).get(...countParams);
+    const { total } = (await db.prepare(countSql).get(...countParams));
 
     const listings = rows.map((row) => {
       const images = JSON.parse(row.images_json);
@@ -898,9 +900,9 @@ function createApiRouter(db, options = {}) {
     });
   });
 
-  router.get("/listings/:id", (req, res) => {
-    const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id);
-    res.json(row ? rowToListing(db, row) : null);
+  router.get("/listings/:id", async (req, res) => {
+    const row = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id));
+    res.json(row ? await rowToListing(db, row) : null);
   });
 
   router.post("/listings", requireSession, listingCreateRateLimiter, async (req, res) => {
@@ -936,7 +938,7 @@ function createApiRouter(db, options = {}) {
       return;
     }
     if (normalizedSourceUrl.value) {
-      const sourceUrlPermission = sourceUrlPermissionError(req.currentUser, db);
+      const sourceUrlPermission = await sourceUrlPermissionError(req.currentUser, db);
       if (sourceUrlPermission) {
         res.status(403).json(sourceUrlPermission);
         return;
@@ -976,22 +978,15 @@ function createApiRouter(db, options = {}) {
     const { images, createdFiles } = gallery;
     const coverCss = images[0].css;
 
-    const insertListing = db.prepare(
-      `INSERT INTO listings
+    const insertListingSql = `INSERT INTO listings
         (id, title, category, subtype, price, locality, region, country, distance, condition, posted, posted_at, freshness, ai_photo, image, description, seller, seller_id, seller_type, trust, sponsored, status, source_url, created_at)
        VALUES
-        (@id, @title, @category, @subtype, @price, @locality, @region, @country, @distance, @condition, @posted, @postedAt, @freshness, @aiPhoto, @image, @description, @seller, @sellerId, @sellerType, @trust, @sponsored, @status, @sourceUrl, @createdAt)`
-    );
+        (@id, @title, @category, @subtype, @price, @locality, @region, @country, @distance, @condition, @posted, @postedAt, @freshness, @aiPhoto, @image, @description, @seller, @sellerId, @sellerType, @trust, @sponsored, @status, @sourceUrl, @createdAt)`;
     // Deployment-readiness audit finding: the listing INSERT and its image
     // INSERTs ran as separate, unguarded statements -- a crash mid-way left
     // a listing with zero/partial images. db.transaction(...) makes this one
     // real all-or-nothing unit, the same pattern seedIfEmpty() and
     // migrateInlineImagesToFiles() (scripts/db.js) already use.
-    const createListing = db.transaction((listingFields) => {
-      insertListing.run(listingFields);
-      images.forEach((image, index) => persistListingImageRow(id, index, image));
-    });
-
     const listingFields = {
       id,
       title: fields.title || "",
@@ -1030,14 +1025,17 @@ function createApiRouter(db, options = {}) {
       createdAt: Date.now()
     };
     try {
-      createListing(listingFields);
+      await db.transaction(async (tx) => {
+        await tx.run(insertListingSql, listingFields);
+        for (const [index, image] of images.entries()) await persistListingImageRow(id, index, image, tx);
+      });
     } catch (error) {
-      createdFiles.forEach(deleteFileIfLocal);
+      await Promise.all(createdFiles.map(deleteFileIfLocal));
       throw error;
     }
 
-    const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(id);
-    res.json(rowToListing(db, row));
+    const row = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(id));
+    res.json(await rowToListing(db, row));
   });
 
   // NM-A13 required a client-supplied `requesterId`, checked against the
@@ -1049,7 +1047,7 @@ function createApiRouter(db, options = {}) {
   router.patch("/listings/:id", requireSession, async (req, res) => {
     const { requesterId, images: rawImages, ...columnFields } = req.body || {};
     void requesterId; // no longer trusted -- kept out of columnFields, never read
-    const existing = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id);
+    const existing = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id));
     if (!existing) {
       res.json(null);
       return;
@@ -1079,9 +1077,9 @@ function createApiRouter(db, options = {}) {
         res.status(400).json(adminSourceUrl.error);
         return;
       }
-      db.prepare("UPDATE listings SET source_url = ? WHERE id = ?").run(adminSourceUrl.value, req.params.id);
-      const adminUpdated = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id);
-      res.json(rowToListing(db, adminUpdated));
+      (await db.prepare("UPDATE listings SET source_url = ? WHERE id = ?").run(adminSourceUrl.value, req.params.id));
+      const adminUpdated = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id));
+      res.json(await rowToListing(db, adminUpdated));
       return;
     }
     if (Object.prototype.hasOwnProperty.call(columnFields, "category") && !VALID_CATEGORIES.has(columnFields.category)) {
@@ -1121,7 +1119,7 @@ function createApiRouter(db, options = {}) {
     // for the boost unlock. Rejecting (rather than silently dropping) keeps
     // the failure explicit and translatable on the client.
     if (Object.prototype.hasOwnProperty.call(columnFields, "sourceUrl")) {
-      const ownerSourcePermission = sourceUrlPermissionError(req.currentUser, db, req.params.id);
+      const ownerSourcePermission = await sourceUrlPermissionError(req.currentUser, db, req.params.id);
       if (ownerSourcePermission) {
         res.status(403).json(ownerSourcePermission);
         return;
@@ -1137,7 +1135,7 @@ function createApiRouter(db, options = {}) {
     let gallery;
     let oldImages = [];
     if (rawImages !== undefined) {
-      oldImages = db.prepare("SELECT css FROM listing_images WHERE listing_id = ? ORDER BY position").all(req.params.id).map((row) => row.css);
+      oldImages = (await db.prepare("SELECT css FROM listing_images WHERE listing_id = ? ORDER BY position").all(req.params.id)).map((row) => row.css);
       const retained = new Set([...oldImages, existing.image]);
       try {
         gallery = await storeListingImages(rawImages, req.params.id, req.currentUser.id, retained);
@@ -1161,22 +1159,22 @@ function createApiRouter(db, options = {}) {
     }
 
     try {
-      db.transaction(() => {
+      (await db.transaction(async (tx) => {
         if (gallery) {
-          const current = db.prepare("SELECT css FROM listing_images WHERE listing_id = ? ORDER BY position").all(req.params.id);
+          const current = (await tx.prepare("SELECT css FROM listing_images WHERE listing_id = ? ORDER BY position").all(req.params.id));
           if (current.length !== oldImages.length || current.some((row, i) => row.css !== oldImages[i])) {
             throw Object.assign(new Error("This gallery was updated. Reload the listing and try again."), { code: "GALLERY_CHANGED" });
           }
-          db.prepare("DELETE FROM listing_images WHERE listing_id = ?").run(req.params.id);
-          gallery.images.forEach((image, index) => persistListingImageRow(req.params.id, index, image));
+          (await tx.prepare("DELETE FROM listing_images WHERE listing_id = ?").run(req.params.id));
+          for (const [index, image] of gallery.images.entries()) await persistListingImageRow(req.params.id, index, image, tx);
         }
         if (setClauses.length > 0) {
           params.id = req.params.id;
-          db.prepare(`UPDATE listings SET ${setClauses.join(", ")} WHERE id = @id`).run(params);
+          (await tx.prepare(`UPDATE listings SET ${setClauses.join(", ")} WHERE id = @id`).run(params));
         }
-      })();
+      }));
     } catch (error) {
-      if (gallery) gallery.createdFiles.forEach(deleteFileIfLocal);
+      if (gallery) await Promise.all(gallery.createdFiles.map(deleteFileIfLocal));
       if (error.code === "GALLERY_CHANGED") {
         res.status(409).json({ error: error.message, code: error.code });
         return;
@@ -1186,16 +1184,16 @@ function createApiRouter(db, options = {}) {
     if (gallery) {
       const currentFiles = new Set(gallery.images.map((image) => image.css));
       for (const css of new Set([...oldImages, existing.image])) {
-        if (css && !currentFiles.has(css)) deleteFileIfLocal(css);
+        if (css && !currentFiles.has(css)) await deleteFileIfLocal(css);
       }
     }
 
-    const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id);
-    res.json(rowToListing(db, row));
+    const row = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id));
+    res.json(await rowToListing(db, row));
   });
 
-  router.delete("/listings/:id", requireSession, (req, res) => {
-    const existing = db.prepare("SELECT seller_id, image FROM listings WHERE id = ?").get(req.params.id);
+  router.delete("/listings/:id", requireSession, async (req, res) => {
+    const existing = (await db.prepare("SELECT seller_id, image FROM listings WHERE id = ?").get(req.params.id));
     if (!existing) {
       res.json(null);
       return;
@@ -1205,53 +1203,52 @@ function createApiRouter(db, options = {}) {
       return;
     }
 
-    const images = db.prepare("SELECT css FROM listing_images WHERE listing_id = ?").all(req.params.id);
-    images.forEach((image) => deleteFileIfLocal(image.css));
-    deleteFileIfLocal(existing.image);
+    const images = (await db.prepare("SELECT css FROM listing_images WHERE listing_id = ?").all(req.params.id));
+    await Promise.all(images.map((image) => deleteFileIfLocal(image.css)));
+    await deleteFileIfLocal(existing.image);
 
     // Deployment-readiness audit finding: these 3 deletes ran as separate,
     // unguarded statements -- a crash between them could leave orphaned
     // listing_images rows referencing a since-deleted listing_id.
-    const deleteListing = db.transaction(() => {
-      db.prepare("DELETE FROM listing_images WHERE listing_id = ?").run(req.params.id);
-      db.prepare("DELETE FROM saved_items WHERE listing_id = ?").run(req.params.id);
-      db.prepare("DELETE FROM listings WHERE id = ?").run(req.params.id);
+    await db.transaction(async (tx) => {
+      await tx.prepare("DELETE FROM listing_images WHERE listing_id = ?").run(req.params.id);
+      await tx.prepare("DELETE FROM saved_items WHERE listing_id = ?").run(req.params.id);
+      await tx.prepare("DELETE FROM listings WHERE id = ?").run(req.params.id);
     });
-    deleteListing();
 
     res.json({ id: req.params.id, deleted: true });
   });
 
   // --- Saved items ---
-  router.get("/saved-items/status", (req, res) => {
-    const row = db
+  router.get("/saved-items/status", async (req, res) => {
+    const row = (await db
       .prepare("SELECT 1 FROM saved_items WHERE user_id = ? AND listing_id = ?")
-      .get(req.query.userId, req.query.listingId);
+      .get(req.query.userId, req.query.listingId));
     res.json(Boolean(row));
   });
 
   // NM-A14: saving requires a real account -- userId is the session's, not
   // whatever the client's body claims.
-  router.post("/saved-items/toggle", requireSession, (req, res) => {
+  router.post("/saved-items/toggle", requireSession, async (req, res) => {
     const userId = req.currentUser.id;
     const { listingId } = req.body || {};
-    const existing = db.prepare("SELECT 1 FROM saved_items WHERE user_id = ? AND listing_id = ?").get(userId, listingId);
+    const existing = (await db.prepare("SELECT 1 FROM saved_items WHERE user_id = ? AND listing_id = ?").get(userId, listingId));
     if (existing) {
-      db.prepare("DELETE FROM saved_items WHERE user_id = ? AND listing_id = ?").run(userId, listingId);
+      (await db.prepare("DELETE FROM saved_items WHERE user_id = ? AND listing_id = ?").run(userId, listingId));
       res.json(false);
     } else {
-      db.prepare("INSERT INTO saved_items (user_id, listing_id, created_at) VALUES (?, ?, ?)").run(userId, listingId, Date.now());
+      (await db.prepare("INSERT INTO saved_items (user_id, listing_id, created_at) VALUES (?, ?, ?)").run(userId, listingId, Date.now()));
       res.json(true);
     }
   });
 
-  router.get("/saved-items", (req, res) => {
-    const rows = db.prepare("SELECT listing_id FROM saved_items WHERE user_id = ?").all(req.query.userId);
+  router.get("/saved-items", async (req, res) => {
+    const rows = (await db.prepare("SELECT listing_id FROM saved_items WHERE user_id = ?").all(req.query.userId));
     res.json(rows.map((row) => row.listing_id));
   });
 
-  router.get("/saved-items/all", (req, res) => {
-    const rows = db.prepare("SELECT user_id, listing_id FROM saved_items").all();
+  router.get("/saved-items/all", async (req, res) => {
+    const rows = (await db.prepare("SELECT user_id, listing_id FROM saved_items").all());
     res.json(rows.map((row) => ({ userId: row.user_id, listingId: row.listing_id })));
   });
 
@@ -1260,7 +1257,7 @@ function createApiRouter(db, options = {}) {
   // "a simple internal structure... an admin could later review", not a
   // full admin console). ---
   // NM-A14: reporting requires a real account -- reporterId is the session's.
-  router.post("/reports", requireSession, reportCreateRateLimiter, (req, res) => {
+  router.post("/reports", requireSession, reportCreateRateLimiter, async (req, res) => {
     const fields = req.body || {};
     const listingId = fields.listingId || null;
     const reportedUserId = fields.reportedUserId || null;
@@ -1273,7 +1270,7 @@ function createApiRouter(db, options = {}) {
       return;
     }
     if (listingId) {
-      const listing = db.prepare("SELECT seller_id FROM listings WHERE id = ?").get(listingId);
+      const listing = (await db.prepare("SELECT seller_id FROM listings WHERE id = ?").get(listingId));
       if (listing && listing.seller_id === req.currentUser.id) {
         res.status(400).json({ error: "You cannot report your own listing.", code: "REPORT_NOT_FOR_SELF" });
         return;
@@ -1290,9 +1287,9 @@ function createApiRouter(db, options = {}) {
       status: "open",
       createdAt: Date.now()
     };
-    db.prepare(
+    (await db.prepare(
       "INSERT INTO reports (id, listing_id, reported_user_id, reporter_id, reason, details, status, created_at) VALUES (@id, @listingId, @reportedUserId, @reporterId, @reason, @details, @status, @createdAt)"
-    ).run(record);
+    ).run(record));
     res.json(record);
   });
 
@@ -1305,13 +1302,13 @@ function createApiRouter(db, options = {}) {
   // from here on, enriched with the reporter/target names/titles the queue
   // needs to display, so the frontend never has to separately re-fetch a
   // listing or profile just to show a reviewer what a report is about.
-  router.get("/reports", requireAdmin, (req, res) => {
-    const rows = db.prepare("SELECT * FROM reports ORDER BY created_at DESC").all();
+  router.get("/reports", requireAdmin, async (req, res) => {
+    const rows = (await db.prepare("SELECT * FROM reports ORDER BY created_at DESC").all());
     res.json(
-      rows.map((row) => {
-        const reporter = db.prepare("SELECT name, email FROM users WHERE id = ?").get(row.reporter_id);
-        const reportedUser = row.reported_user_id ? db.prepare("SELECT name, email, flagged FROM users WHERE id = ?").get(row.reported_user_id) : null;
-        const listing = row.listing_id ? db.prepare("SELECT title, admin_hidden FROM listings WHERE id = ?").get(row.listing_id) : null;
+      rows.map(async (row) => {
+        const reporter = (await db.prepare("SELECT name, email FROM users WHERE id = ?").get(row.reporter_id));
+        const reportedUser = row.reported_user_id ? (await db.prepare("SELECT name, email, flagged FROM users WHERE id = ?").get(row.reported_user_id)) : null;
+        const listing = row.listing_id ? (await db.prepare("SELECT title, admin_hidden FROM listings WHERE id = ?").get(row.listing_id)) : null;
         return {
           id: row.id,
           listingId: row.listing_id,
@@ -1336,13 +1333,13 @@ function createApiRouter(db, options = {}) {
   // (requirement 3). Deliberately narrow: only `status` can change here,
   // never the report's own content (reason/details/who-reported-whom stay
   // exactly as originally filed, an honest record of what was reported).
-  router.patch("/reports/:id", requireAdmin, (req, res) => {
+  router.patch("/reports/:id", requireAdmin, async (req, res) => {
     const status = (req.body || {}).status;
     if (!REPORT_STATUSES.has(status)) {
       res.status(400).json({ error: "Invalid report status.", code: "INVALID_REPORT_STATUS" });
       return;
     }
-    const result = db.prepare("UPDATE reports SET status = ? WHERE id = ?").run(status, req.params.id);
+    const result = (await db.prepare("UPDATE reports SET status = ? WHERE id = ?").run(status, req.params.id));
     if (result.changes === 0) {
       res.status(404).json({ error: "Report not found.", code: "REPORT_NOT_FOUND" });
       return;
@@ -1353,8 +1350,8 @@ function createApiRouter(db, options = {}) {
   // --- Admin moderation actions on listings/users (NM-A21). Deliberately
   // minimal -- hide/unhide a listing, flag/unflag a user -- no broader
   // admin console or workflow beyond this, per the task's own scope limit. ---
-  router.post("/admin/listings/:id/hide", requireAdmin, (req, res) => {
-    const result = db.prepare("UPDATE listings SET admin_hidden = 1 WHERE id = ?").run(req.params.id);
+  router.post("/admin/listings/:id/hide", requireAdmin, async (req, res) => {
+    const result = (await db.prepare("UPDATE listings SET admin_hidden = 1 WHERE id = ?").run(req.params.id));
     if (result.changes === 0) {
       res.status(404).json({ error: "Listing not found.", code: "LISTING_NOT_FOUND" });
       return;
@@ -1362,8 +1359,8 @@ function createApiRouter(db, options = {}) {
     res.json({ id: req.params.id, adminHidden: true });
   });
 
-  router.post("/admin/listings/:id/unhide", requireAdmin, (req, res) => {
-    const result = db.prepare("UPDATE listings SET admin_hidden = 0 WHERE id = ?").run(req.params.id);
+  router.post("/admin/listings/:id/unhide", requireAdmin, async (req, res) => {
+    const result = (await db.prepare("UPDATE listings SET admin_hidden = 0 WHERE id = ?").run(req.params.id));
     if (result.changes === 0) {
       res.status(404).json({ error: "Listing not found.", code: "LISTING_NOT_FOUND" });
       return;
@@ -1371,8 +1368,8 @@ function createApiRouter(db, options = {}) {
     res.json({ id: req.params.id, adminHidden: false });
   });
 
-  router.post("/admin/users/:id/flag", requireAdmin, (req, res) => {
-    const result = db.prepare("UPDATE users SET flagged = 1 WHERE id = ?").run(req.params.id);
+  router.post("/admin/users/:id/flag", requireAdmin, async (req, res) => {
+    const result = (await db.prepare("UPDATE users SET flagged = 1 WHERE id = ?").run(req.params.id));
     if (result.changes === 0) {
       res.status(404).json({ error: "User not found.", code: "USER_NOT_FOUND" });
       return;
@@ -1380,8 +1377,8 @@ function createApiRouter(db, options = {}) {
     res.json({ id: req.params.id, flagged: true });
   });
 
-  router.post("/admin/users/:id/unflag", requireAdmin, (req, res) => {
-    const result = db.prepare("UPDATE users SET flagged = 0 WHERE id = ?").run(req.params.id);
+  router.post("/admin/users/:id/unflag", requireAdmin, async (req, res) => {
+    const result = (await db.prepare("UPDATE users SET flagged = 0 WHERE id = ?").run(req.params.id));
     if (result.changes === 0) {
       res.status(404).json({ error: "User not found.", code: "USER_NOT_FOUND" });
       return;
@@ -1394,37 +1391,37 @@ function createApiRouter(db, options = {}) {
   // ability to message each other), never a punitive action visible to or
   // reversible only by the blocked user. requireSession throughout: blocking
   // is meaningless for a guest with no persistent identity to attach it to. ---
-  router.post("/blocks", requireSession, (req, res) => {
+  router.post("/blocks", requireSession, async (req, res) => {
     const blockedId = (req.body || {}).blockedUserId;
     if (!blockedId || blockedId === req.currentUser.id) {
       res.status(400).json({ error: "You cannot block yourself.", code: "BLOCK_NOT_FOR_SELF" });
       return;
     }
-    const target = db.prepare("SELECT id FROM users WHERE id = ?").get(blockedId);
+    const target = (await db.prepare("SELECT id FROM users WHERE id = ?").get(blockedId));
     if (!target) {
       res.status(404).json({ error: "That user could not be found.", code: "BLOCK_TARGET_NOT_FOUND" });
       return;
     }
-    db.prepare("INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)").run(req.currentUser.id, blockedId, Date.now());
+    (await db.prepare("INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)").run(req.currentUser.id, blockedId, Date.now()));
     res.json({ blockedUserId: blockedId });
   });
 
-  router.delete("/blocks/:userId", requireSession, (req, res) => {
-    db.prepare("DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?").run(req.currentUser.id, req.params.userId);
+  router.delete("/blocks/:userId", requireSession, async (req, res) => {
+    (await db.prepare("DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?").run(req.currentUser.id, req.params.userId));
     res.json({ blockedUserId: req.params.userId, removed: true });
   });
 
   // A guest has nothing to fetch (no session, no blocks) -- requireSession
   // keeps this consistent with every other per-user read in this app.
-  router.get("/blocks", requireSession, (req, res) => {
-    const rows = db.prepare("SELECT blocked_id FROM blocks WHERE blocker_id = ?").all(req.currentUser.id);
+  router.get("/blocks", requireSession, async (req, res) => {
+    const rows = (await db.prepare("SELECT blocked_id FROM blocks WHERE blocker_id = ?").all(req.currentUser.id));
     res.json(rows.map((row) => row.blocked_id));
   });
 
   // --- Conversations & messages ---
   // NM-A14: messaging requires a real account -- the acting user must
   // genuinely be one of the participants, not merely claimed as one.
-  router.post("/conversations/start-or-get", requireSession, (req, res) => {
+  router.post("/conversations/start-or-get", requireSession, async (req, res) => {
     const { listingId, participantIds } = req.body || {};
     // Deployment-readiness audit finding (confirmed live, reproducible): a
     // seed listing's sellerId is null (see db/seed-data.js), and this route
@@ -1450,21 +1447,27 @@ function createApiRouter(db, options = {}) {
     // either direction -- checked against every OTHER participant being
     // added, not just a single seller, so this stays correct if this ever
     // grows beyond 1:1 conversations.
-    const blockedWithSomeone = ids.some((id) => id !== req.currentUser.id && isBlockedPair(db, req.currentUser.id, id));
+    const blockedWithSomeone = (await Promise.all(ids
+      .filter((id) => id !== req.currentUser.id)
+      .map((id) => isBlockedPair(db, req.currentUser.id, id)))).some(Boolean);
     if (blockedWithSomeone) {
       res.status(403).json({ error: "You can't message this user.", code: "BLOCKED" });
       return;
     }
 
-    const candidates = db.prepare("SELECT id FROM conversations WHERE listing_id = ?").all(listingId);
-    const existing = candidates.find((candidate) => {
-      const existingIds = conversationParticipantIds(db, candidate.id);
-      return ids.every((id) => existingIds.includes(id));
-    });
+    const candidates = (await db.prepare("SELECT id FROM conversations WHERE listing_id = ?").all(listingId));
+    let existing = null;
+    for (const candidate of candidates) {
+      const existingIds = await conversationParticipantIds(db, candidate.id);
+      if (ids.every((id) => existingIds.includes(id))) {
+        existing = candidate;
+        break;
+      }
+    }
 
     if (existing) {
-      const row = db.prepare("SELECT * FROM conversations WHERE id = ?").get(existing.id);
-      res.json(rowToConversation(db, row));
+      const row = (await db.prepare("SELECT * FROM conversations WHERE id = ?").get(existing.id));
+      res.json(await rowToConversation(db, row));
       return;
     }
 
@@ -1473,12 +1476,10 @@ function createApiRouter(db, options = {}) {
     // Deployment-readiness audit finding: the conversation INSERT and its
     // participant INSERTs ran as separate, unguarded statements -- same
     // partial-write risk as the listing writes above.
-    const createConversation = db.transaction(() => {
-      db.prepare("INSERT INTO conversations (id, listing_id, created_at) VALUES (?, ?, ?)").run(id, listingId, createdAt);
-      const insertParticipant = db.prepare("INSERT INTO conversation_participants (conversation_id, user_id) VALUES (?, ?)");
-      ids.forEach((userId) => insertParticipant.run(id, userId));
+    await db.transaction(async (tx) => {
+      await tx.prepare("INSERT INTO conversations (id, listing_id, created_at) VALUES (?, ?, ?)").run(id, listingId, createdAt);
+      for (const userId of ids) await tx.prepare("INSERT INTO conversation_participants (conversation_id, user_id) VALUES (?, ?)").run(id, userId);
     });
-    createConversation();
 
     res.json({ id, listingId, participantIds: ids.slice(), createdAt });
   });
@@ -1489,15 +1490,15 @@ function createApiRouter(db, options = {}) {
   // only ever calls this with the signed-in user's own id, so deriving it
   // server-side from the real session instead is a pure hardening change,
   // not a behavior change for any real caller.
-  router.get("/conversations", requireSession, (req, res) => {
-    const rows = db
+  router.get("/conversations", requireSession, async (req, res) => {
+    const rows = (await db
       .prepare(
         `SELECT DISTINCT c.* FROM conversations c
          JOIN conversation_participants p ON p.conversation_id = c.id
          WHERE p.user_id = ?`
       )
-      .all(req.currentUser.id);
-    res.json(rows.map((row) => rowToConversation(db, row)));
+      .all(req.currentUser.id));
+    res.json(await Promise.all(rows.map((row) => rowToConversation(db, row))));
   });
 
   // Deployment-readiness audit finding: this route had NO auth check at all
@@ -1511,17 +1512,17 @@ function createApiRouter(db, options = {}) {
   // signed-in user can't see every OTHER user's conversations, not just
   // guests) is a real follow-up, deliberately out of this small fix's scope
   // -- see DEPLOYMENT_READINESS_PLAN.md.
-  router.get("/conversations/all", requireSession, (req, res) => {
-    const rows = db.prepare("SELECT * FROM conversations").all();
-    res.json(rows.map((row) => rowToConversation(db, row)));
+  router.get("/conversations/all", requireSession, async (req, res) => {
+    const rows = (await db.prepare("SELECT * FROM conversations").all());
+    res.json(await Promise.all(rows.map((row) => rowToConversation(db, row))));
   });
 
-  router.post("/conversations/:id/messages", requireSession, messageCreateRateLimiter, (req, res) => {
+  router.post("/conversations/:id/messages", requireSession, messageCreateRateLimiter, async (req, res) => {
     // Deployment-readiness audit finding: this route required a session but
     // never checked the caller was actually a participant of conversation
     // :id -- any signed-in user could post into any conversation. Real
     // object-level authorization, not just authentication.
-    const participantIds = conversationParticipantIds(db, req.params.id);
+    const participantIds = await conversationParticipantIds(db, req.params.id);
     if (!participantIds.includes(req.currentUser.id)) {
       res.status(403).json({ error: "You're not part of this conversation.", code: "NOT_A_PARTICIPANT" });
       return;
@@ -1532,7 +1533,7 @@ function createApiRouter(db, options = {}) {
     // nothing about someone already mid-conversation, which is the more
     // realistic case a block actually needs to handle.
     const otherParticipants = participantIds.filter((id) => id !== req.currentUser.id);
-    if (otherParticipants.some((id) => isBlockedPair(db, req.currentUser.id, id))) {
+    if ((await Promise.all(otherParticipants.map((id) => isBlockedPair(db, req.currentUser.id, id)))).some(Boolean)) {
       res.status(403).json({ error: "You can't message this user.", code: "BLOCKED" });
       return;
     }
@@ -1544,13 +1545,13 @@ function createApiRouter(db, options = {}) {
       text: fields.text || "",
       sentAt: Date.now()
     };
-    db.prepare("INSERT INTO messages (id, conversation_id, sender_id, text, sent_at) VALUES (?, ?, ?, ?, ?)").run(
+    (await db.prepare("INSERT INTO messages (id, conversation_id, sender_id, text, sent_at) VALUES (?, ?, ?, ?, ?)").run(
       record.id,
       record.conversationId,
       record.senderId,
       record.text,
       record.sentAt
-    );
+    ));
     res.json(record);
   });
 
@@ -1558,12 +1559,12 @@ function createApiRouter(db, options = {}) {
   // no participant check at all -- anyone who knew/guessed a conversation id
   // could read its full message history. Same real object-level
   // authorization as the POST route above.
-  router.get("/conversations/:id/messages", requireSession, (req, res) => {
-    if (!conversationParticipantIds(db, req.params.id).includes(req.currentUser.id)) {
+  router.get("/conversations/:id/messages", requireSession, async (req, res) => {
+    if (!(await conversationParticipantIds(db, req.params.id)).includes(req.currentUser.id)) {
       res.status(403).json({ error: "You're not part of this conversation.", code: "NOT_A_PARTICIPANT" });
       return;
     }
-    const rows = db.prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY sent_at ASC").all(req.params.id);
+    const rows = (await db.prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY sent_at ASC").all(req.params.id));
     res.json(rows.map(rowToMessage));
   });
 

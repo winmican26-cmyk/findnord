@@ -1,3 +1,55 @@
 [build]
   command = "npm run build:netlify"
   publish = ".netlify-publish"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  external_node_modules = ["express", "serverless-http", "pg", "@netlify/database", "@netlify/blobs", "sharp"]
+  included_files = [".netlify-publish/index.html"]
+  region = "eu-central-1"
+
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/uploads/*"
+  to = "/.netlify/functions/api/uploads/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/listing/*"
+  to = "/.netlify/functions/api/listing/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/profile/*"
+  to = "/.netlify/functions/api/profile/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/robots.txt"
+  to = "/.netlify/functions/api/robots.txt"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/sitemap.xml"
+  to = "/.netlify/functions/api/sitemap.xml"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/site.webmanifest"
+  to = "/.netlify/functions/api/site.webmanifest"
+  status = 200
+  force = true

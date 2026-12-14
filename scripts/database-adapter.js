@@ -1,52 +1,88 @@
 "use strict";
 
 const { AsyncLocalStorage } = require("node:async_hooks");
+const sqliteAdapters = new WeakMap();
 
 // Shared SQL uses positional ? parameters and standard quoting. Use a native
 // { sqlite, postgres } pair for dialect-specific syntax or question-mark operators.
 const sharedSqlTokens = /'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*[\s\S]*?\*\/|\?/g;
 
 function postgresSql(sql, params) {
+  if (!Array.isArray(params)) {
+    const values = [];
+    const converted = sql.replace(/@([A-Za-z_][A-Za-z0-9_]*)/g, (token, key) => {
+      if (!Object.prototype.hasOwnProperty.call(params, key)) throw new TypeError(`Missing SQL parameter ${key}`);
+      let index = values.indexOf(key);
+      if (index < 0) {
+        values.push(key);
+        index = values.length - 1;
+      }
+      return `$${index + 1}`;
+    });
+    if (!values.length) throw new TypeError("Named SQL parameters are required for object parameters");
+    return { sql: converted, params: values.map((key) => params[key]) };
+  }
   let count = 0;
-  const converted = sql.replace(sharedSqlTokens, (token) => token === "?" ? `$${++count}` : token);
+  let converted = sql.replace(sharedSqlTokens, (token) => token === "?" ? `$${++count}` : token);
   if (count !== params.length) {
     throw new TypeError(`Expected ${count} SQL parameters, received ${params.length}`);
   }
-  return converted;
+  if (/\bINSERT\s+OR\s+IGNORE\s+INTO\b/i.test(converted)) {
+    converted = converted.replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/i, "INSERT INTO").replace(/;\s*$/, "") + " ON CONFLICT DO NOTHING";
+  }
+  return { sql: converted, params };
 }
 
 function queryMethods(dialect, execute) {
   async function query(method, sql, params) {
-    if (!Array.isArray(params)) throw new TypeError("SQL parameters must be an array");
+    if (!Array.isArray(params) && (!params || typeof params !== "object" || Array.isArray(params))) {
+      throw new TypeError("SQL parameters must be an array or named-parameter object");
+    }
     let statement = sql?.[dialect];
-    if (typeof sql === "string") statement = dialect === "postgres" ? postgresSql(sql, params) : sql;
+    let values = params;
+    if (typeof sql === "string" && dialect === "postgres") {
+      const converted = postgresSql(sql, params);
+      statement = converted.sql;
+      values = converted.params;
+    } else if (typeof sql === "string") {
+      statement = sql;
+    }
     if (typeof statement !== "string") throw new TypeError(`Missing ${dialect} SQL statement`);
-    return execute(method, statement, params);
+    return execute(method, statement, values);
   }
 
   return {
     dialect,
     get: (sql, params = []) => query("get", sql, params),
     all: (sql, params = []) => query("all", sql, params),
-    run: (sql, params = []) => query("run", sql, params)
+    run: (sql, params = []) => query("run", sql, params),
+    prepare(sql) {
+      const bind = (params) => params.length === 1 && params[0] && typeof params[0] === "object" && !Array.isArray(params[0])
+        ? params[0]
+        : params;
+      return {
+        get: (...params) => query("get", sql, bind(params)),
+        all: (...params) => query("all", sql, bind(params)),
+        run: (...params) => query("run", sql, bind(params))
+      };
+    }
   };
 }
 
 function createAdapter(dialect, query, withAccess, withTransaction) {
   const scope = new AsyncLocalStorage();
-  function requireRootScope() {
-    if (scope.getStore()) throw new Error("Use the scoped database inside a transaction");
+  function execute(method, sql, params) {
+    const transactionScope = scope.getStore();
+    if (transactionScope) throw new Error("Use the scoped database inside a transaction");
+    return withAccess(() => query(method, sql, params));
   }
 
-  return {
-    ...queryMethods(dialect, (method, sql, params) => {
-      requireRootScope();
-      return withAccess(() => query(method, sql, params));
-    }),
+  const adapter = {
+    ...queryMethods(dialect, execute),
     async transaction(callback) {
-      requireRootScope();
       return withAccess(() => withTransaction(async (execute) => {
         const transactionScope = { active: true };
+        transactionScope.execute = execute;
         const transaction = queryMethods(dialect, (method, sql, params) => {
           if (!transactionScope.active || scope.getStore() !== transactionScope) {
             throw new Error("Scoped database must be used inside its active transaction");
@@ -61,6 +97,7 @@ function createAdapter(dialect, query, withAccess, withTransaction) {
       }));
     }
   };
+  return adapter;
 }
 
 // Wrap each SQLite connection once. All root operations wait for the active
@@ -78,7 +115,8 @@ function createSqliteAdapter(database) {
   }
 
   function query(method, sql, params) {
-    const result = database.prepare(sql)[method](...params);
+    const statement = database.prepare(sql);
+    const result = Array.isArray(params) ? statement[method](...params) : statement[method](params);
     return method === "run" ? { changes: result.changes } : result;
   }
 
@@ -144,4 +182,11 @@ function createPostgresAdapter(pool) {
   });
 }
 
-module.exports = { createSqliteAdapter, createPostgresAdapter };
+function asDatabase(database) {
+  if (database?.dialect) return database;
+  if (!database || typeof database.prepare !== "function") throw new TypeError("A database adapter is required");
+  if (!sqliteAdapters.has(database)) sqliteAdapters.set(database, createSqliteAdapter(database));
+  return sqliteAdapters.get(database);
+}
+
+module.exports = { createSqliteAdapter, createPostgresAdapter, asDatabase };

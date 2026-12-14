@@ -95,11 +95,27 @@ async function optimizeOversizedImage(buffer) {
   );
 }
 
-function createImageStorage(uploadsDir) {
+function createImageStorage(uploadsDir, objectStorage = null) {
   const resolvedDir = uploadsDir || process.env.UPLOADS_DIR || DEFAULT_UPLOADS_DIR;
 
   function ensureUploadsDir() {
+    if (objectStorage) return;
     fs.mkdirSync(resolvedDir, { recursive: true });
+  }
+
+  async function getImageBuffer(storageKey) {
+    const safeKey = path.basename(String(storageKey || ""));
+    if (!safeKey || safeKey !== storageKey) return null;
+    if (objectStorage) {
+      const value = await objectStorage.get(safeKey);
+      return value ? Buffer.from(value) : null;
+    }
+    try {
+      return fs.readFileSync(path.join(resolvedDir, safeKey));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
   }
 
   async function recordForLocalCss(css, options = {}) {
@@ -120,8 +136,8 @@ function createImageStorage(uploadsDir) {
     }
 
     const storageKey = path.basename(match[1]);
-    const filePath = path.join(resolvedDir, storageKey);
-    if (!fs.existsSync(filePath)) {
+    const buffer = await getImageBuffer(storageKey);
+    if (!buffer) {
       return {
         css,
         mimeType: null,
@@ -136,7 +152,6 @@ function createImageStorage(uploadsDir) {
       };
     }
 
-    const buffer = fs.readFileSync(filePath);
     const dimensions = await readableMetadata(buffer, true);
     const extension = path.extname(storageKey).slice(1).toLowerCase();
     const mimeType = Object.entries(MIME_EXTENSIONS).find(([, ext]) => ext === extension)?.[0] || null;
@@ -187,23 +202,27 @@ function createImageStorage(uploadsDir) {
 
     const extension = MIME_EXTENSIONS[outputMimeType];
     const fileName = `${safeFilenameBase(filenameBase)}.${extension}`;
-    const filePath = path.join(resolvedDir, fileName);
-    const tempPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-    ensureUploadsDir();
-    let descriptor;
-    let createdTemp = false;
-    try {
-      descriptor = fs.openSync(tempPath, "wx");
-      createdTemp = true;
-      fs.writeFileSync(descriptor, outputBuffer);
-      fs.closeSync(descriptor);
-      descriptor = undefined;
-      fs.renameSync(tempPath, filePath);
-    } finally {
-      if (descriptor !== undefined) fs.closeSync(descriptor);
-      if (createdTemp) {
-        try { fs.unlinkSync(tempPath); } catch (error) {
-          if (error.code !== "ENOENT") throw error;
+    if (objectStorage) {
+      await objectStorage.set(fileName, outputBuffer, { mimeType: outputMimeType });
+    } else {
+      const filePath = path.join(resolvedDir, fileName);
+      const tempPath = `${filePath}.${crypto.randomUUID()}.tmp`;
+      ensureUploadsDir();
+      let descriptor;
+      let createdTemp = false;
+      try {
+        descriptor = fs.openSync(tempPath, "wx");
+        createdTemp = true;
+        fs.writeFileSync(descriptor, outputBuffer);
+        fs.closeSync(descriptor);
+        descriptor = undefined;
+        fs.renameSync(tempPath, filePath);
+      } finally {
+        if (descriptor !== undefined) fs.closeSync(descriptor);
+        if (createdTemp) {
+          try { fs.unlinkSync(tempPath); } catch (error) {
+            if (error.code !== "ENOENT") throw error;
+          }
         }
       }
     }
@@ -285,18 +304,21 @@ function createImageStorage(uploadsDir) {
 
   function deleteFileIfLocal(css) {
     const match = LOCAL_FILE_URL_PATTERN.exec(css || "");
-    if (!match) return;
+    if (!match) return Promise.resolve();
+    if (objectStorage) return objectStorage.delete(path.basename(match[1]));
     try {
       fs.unlinkSync(path.join(resolvedDir, path.basename(match[1])));
     } catch (_error) {
       // Already gone, or never existed.
     }
+    return Promise.resolve();
   }
 
   return {
     uploadsDir: resolvedDir,
     ensureUploadsDir,
     saveImageRecord,
+    getImageBuffer,
     saveImageIfInline,
     saveImageIfInlineSync,
     inspectAndOptimizeLocalFileSync,

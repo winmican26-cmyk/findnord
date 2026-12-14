@@ -15,10 +15,14 @@
   },
   "dependencies": {
     "@aws-sdk/client-ses": "^3.600.0",
+    "@netlify/blobs": "^11.1.13",
+    "@netlify/database": "^2.0.4",
     "@sentry/node": "^8.25.0",
     "better-sqlite3": "^13.0.3",
     "compression": "^1.8.2",
     "express": "^5.2.1",
+    "pg": "^8.23.1",
+    "serverless-http": "^4.0.0",
     "sharp": "^0.34.5"
   },
   "devDependencies": {

@@ -14,7 +14,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const express = require("express");
 const compression = require("compression");
-const { openDatabase } = require("./db");
+const { asDatabase } = require("./database-adapter");
 const { createApiRouter, rowToListing } = require("./api");
 const { createImageStorage } = require("./image-storage");
 const { attachSession, requireSession, createAuthRouter } = require("./auth");
@@ -228,8 +228,9 @@ function securityHeaders(req, res, next) {
   next();
 }
 
-function createApp(db, uploadsDir) {
-  const imageStorage = createImageStorage(uploadsDir);
+function createApp(db, uploadsDir, options = {}) {
+  db = asDatabase(db);
+  const imageStorage = options.imageStorage || createImageStorage(uploadsDir, options.objectStorage);
   imageStorage.ensureUploadsDir();
 
   const app = express();
@@ -258,7 +259,27 @@ function createApp(db, uploadsDir) {
     generateImageRateLimiter,
     handleGenerateImage
   );
-  app.use("/api", createApiRouter(db, { uploadsDir: imageStorage.uploadsDir }));
+  app.use("/api", createApiRouter(db, { uploadsDir: imageStorage.uploadsDir, imageStorage }));
+  app.get("/uploads/:filename", async (req, res, next) => {
+    try {
+      const buffer = await imageStorage.getImageBuffer(req.params.filename);
+      if (!buffer) {
+        res.status(404).end();
+        return;
+      }
+      const extension = path.extname(req.params.filename).toLowerCase();
+      const mimeType = ({ ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif" })[extension];
+      if (!mimeType) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader("Content-Type", mimeType);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.send(buffer);
+    } catch (error) {
+      next(error);
+    }
+  });
   app.use("/uploads", express.static(imageStorage.uploadsDir));
 
   // NM-A25: real, shareable deep-link routes. Read once here (not per
@@ -270,17 +291,17 @@ function createApp(db, uploadsDir) {
   // content instead of a plain 404 (none of these paths ever collide with a
   // real static file at that same path, so ordering relative to static is
   // otherwise inert -- this is just the clearest place to put them).
-  const indexHtmlTemplate = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const indexHtmlTemplate = options.indexHtml || fs.readFileSync(path.join(root, "index.html"), "utf8");
 
-  app.get("/listing/:id", (req, res) => {
+  app.get("/listing/:id", async (req, res) => {
     const base = `${req.protocol}://${req.get("host")}`;
     const canonicalUrl = `${base}/listing/${encodeURIComponent(req.params.id)}`;
-    const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id);
+    const row = (await db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id));
     if (!row) {
       res.status(404).type("html").send(renderIndexWithMeta(indexHtmlTemplate, { title: "Listing not found — FindNord", url: canonicalUrl }));
       return;
     }
-    const listing = rowToListing(db, row);
+    const listing = await rowToListing(db, row);
     const image = realImageUrlFromListing(listing);
     
     // AI Optimization: JSON-LD structured data for Product/Offer
@@ -325,10 +346,10 @@ function createApp(db, uploadsDir) {
     );
   });
 
-  app.get("/profile/:id", (req, res) => {
+  app.get("/profile/:id", async (req, res) => {
     const base = `${req.protocol}://${req.get("host")}`;
     const canonicalUrl = `${base}/profile/${encodeURIComponent(req.params.id)}`;
-    const row = db.prepare("SELECT id, name, created_at FROM users WHERE id = ?").get(req.params.id);
+    const row = (await db.prepare("SELECT id, name, created_at FROM users WHERE id = ?").get(req.params.id));
     if (!row) {
       res.status(404).type("html").send(renderIndexWithMeta(indexHtmlTemplate, { title: "Profile not found — FindNord", url: canonicalUrl }));
       return;
@@ -417,10 +438,10 @@ Crawl-delay: 10
     const now = new Date().toISOString().split("T")[0];
     
     // Get all active listings
-    const listings = db.prepare("SELECT id, posted_at FROM listings WHERE status = 'active' AND (admin_hidden IS NULL OR admin_hidden = 0) ORDER BY posted_at DESC LIMIT 50000").all();
+    const listings = (await db.prepare("SELECT id, posted_at FROM listings WHERE status = 'active' AND (admin_hidden IS NULL OR admin_hidden = 0) ORDER BY posted_at DESC LIMIT 50000").all());
     
     // Get all public profiles
-    const profiles = db.prepare("SELECT id FROM users WHERE is_admin = 0").all();
+    const profiles = (await db.prepare("SELECT id FROM users WHERE is_admin = 0").all());
     
     // Static pages
     const staticPages = [
@@ -825,7 +846,7 @@ ${base}/openapi.json
     res.json(manifest);
   });
 
-  app.use(express.static(root));
+  if (options.serveStatic !== false) app.use(express.static(options.staticDir || root));
 
   // Sentry error handler (must be before custom error handler)
   if (process.env.SENTRY_DSN) {
@@ -856,6 +877,7 @@ ${base}/openapi.json
 }
 
 function startServer(options = {}) {
+  const { openDatabase } = require("./db");
   const db = openDatabase(options.dbPath, { uploadsDir: options.uploadsDir });
   const app = createApp(db, options.uploadsDir);
   const server = app.listen(options.port ?? port, "0.0.0.0", () => {
